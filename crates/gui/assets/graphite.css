@@ -1,0 +1,47 @@
+/*
+  Graphite: luminous terminal lattice. Dark only, so light and dark share one block.
+  Names are shadcn slots; comments give the Graphite token each one maps to.
+*/
+:root, .dark {
+  --background: #0a0a0a;            /* Obsidian Canvas */
+  --foreground: #fafafa;            /* Cloud White */
+  --card: #0a0a0a;                  /* Obsidian Canvas: cards are bordered, not lifted */
+  --card-foreground: #fafafa;
+  --popover: #171717;               /* Charcoal Surface */
+  --popover-foreground: #fafafa;
+  --primary: #e5e5e5;               /* Paper White conversion button */
+  --primary-foreground: #171717;
+  --secondary: #262626;             /* Graphite Edge secondary fill */
+  --secondary-foreground: #fafafa;
+  --muted: #171717;                 /* Charcoal Surface */
+  --muted-foreground: #a1a1a1;      /* Fog */
+  --accent: #262626;                /* hover fill */
+  --accent-foreground: #fafafa;
+  --destructive: #f87171;
+  --destructive-foreground: #0a0a0a;
+  --success: #4ade80;
+  --success-foreground: #0a0a0a;
+  --warning: #ff8833;               /* Signal Orange */
+  --warning-foreground: #0a0a0a;
+  --info: #2e73fc;                  /* Solar Spectrum blue */
+  --info-foreground: #fafafa;
+  --link: #ff8833;                  /* Signal Orange */
+  --border: #262626;                /* Graphite Edge */
+  --input: #262626;
+  --ring: #737373;                  /* Ash */
+  --chart-1: #fafafa;
+  --chart-2: #a1a1a1;
+  --chart-3: #737373;
+  --chart-4: #464646;
+  --chart-5: #262626;
+  --radius: 10px;                   /* cards, inputs, media; buttons get radius.md = 8px */
+  --sidebar: #0a0a0a;
+  --sidebar-foreground: #fafafa;
+  --sidebar-muted-foreground: #a1a1a1;
+  --sidebar-primary: #e5e5e5;
+  --sidebar-primary-foreground: #171717;
+  --sidebar-accent: #171717;
+  --sidebar-accent-foreground: #fafafa;
+  --sidebar-border: #262626;
+  --sidebar-ring: #737373;
+}

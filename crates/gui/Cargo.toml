@@ -1,0 +1,19 @@
+[package]
+name = "kinoko"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+rust-version = "1.100"
+
+[dependencies]
+kinoko-core.workspace = true
+# Same version gpui decodes with; used for first-frame thumbnails.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp", "bmp"] }
+async-channel = "2"
+web-time = "1.1"
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.16", features = ["font-kit", "wayland"] }
+gpui-icons = "=0.10.0"
+gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-pre", "x11", "component"] }
+
+[dev-dependencies]
+gpui-kit = { version = "=0.13.0", default-features = false, features = ["gpui-pre", "x11", "component", "test-support"] }

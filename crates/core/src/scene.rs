@@ -1,4 +1,5 @@
-//! Wallpaper Engine scenes, reduced to layers: a quad, its material's shader, and its effects.
+//! Wallpaper Engine scenes, reduced to what draws: image layers (a quad, its material's shader,
+//! and its effects) and particle systems.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -8,6 +9,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
+use crate::particle::{self, Overrides};
 use crate::pkg::{Package, invalid};
 use crate::shader;
 use crate::tex::{self, Image};
@@ -18,11 +20,16 @@ pub struct Scene {
     pub height: f32,
     pub clear: [f32; 3],
     /// Back to front.
-    pub layers: Vec<Layer>,
+    pub objects: Vec<Object>,
     /// Textures the passes sample, by name. Empty when loaded without decoding.
     pub images: HashMap<String, Image>,
     /// Layers and effects that were left out, and why.
     pub skipped: Vec<String>,
+}
+
+pub enum Object {
+    Layer(Layer),
+    Particles(Particles),
 }
 
 pub struct Layer {
@@ -38,6 +45,19 @@ pub struct Layer {
     pub material: Pass,
     /// Applied in order to the material's output.
     pub effects: Vec<Effect>,
+}
+
+pub struct Particles {
+    pub name: String,
+    /// System space to scene space: x' = a x + c y + e, y' = b x + d y + f, as [a b c d e f].
+    pub transform: [f32; 6],
+    pub blend: Blend,
+    /// Draws the particles with `genericparticle`.
+    pub material: Pass,
+    pub definition: particle::Definition,
+    pub overrides: Overrides,
+    /// Its share of the scene's particle budget.
+    pub max: usize,
 }
 
 pub struct Effect {
@@ -86,7 +106,7 @@ impl Scene {
     /// Loads a scene file (the project's `file`) from `scene.pkg` or loose files, plus WE's `assets`.
     pub fn load(file: &Path, assets: Option<&Path>) -> io::Result<Self> {
         let scene = Self::read(file, assets, true)?;
-        if scene.layers.is_empty() {
+        if scene.objects.is_empty() {
             return Err(invalid(&format!(
                 "nothing in this scene can be drawn yet ({})",
                 scene.skipped.join("; ")
@@ -97,7 +117,7 @@ impl Scene {
 
     /// True when the scene has layers this renderer can draw. Cheap: it reads no textures.
     pub fn drawable(file: &Path, assets: Option<&Path>) -> bool {
-        Self::read(file, assets, false).is_ok_and(|s| !s.layers.is_empty())
+        Self::read(file, assets, false).is_ok_and(|s| !s.objects.is_empty())
     }
 
     /// With `decode` off, no textures are read.
@@ -156,23 +176,54 @@ impl Scene {
             width: size("width", 1920.),
             height: size("height", 1080.),
             clear: vec3(&props.floats(general.get("clearcolor"), &[0., 0., 0.])),
-            layers: Vec::new(),
+            objects: Vec::new(),
             images: HashMap::new(),
             skipped: Vec::new(),
         };
         for o in &objects {
-            let Some(model_name) = o.get("image").and_then(Value::as_str) else {
-                continue;
+            let str = |key| o.get(key).and_then(Value::as_str);
+            let built = match (str("image"), str("particle")) {
+                (Some(model), _) => {
+                    let name = str("name").unwrap_or(model);
+                    layer(o, name, model, &by_id, &mut ctx, &mut out.skipped)
+                        .map(|l| l.map(Object::Layer))
+                        .map_err(|e| (name, e))
+                }
+                (None, Some(file)) => {
+                    let name = str("name").unwrap_or(file);
+                    particles(o, name, file, &by_id, &mut ctx, &mut out.skipped)
+                        .map(|p| p.map(Object::Particles))
+                        .map_err(|e| (name, e))
+                }
+                _ => continue,
             };
-            let name = o.get("name").and_then(Value::as_str).unwrap_or(model_name);
-            match layer(o, name, model_name, &by_id, &mut ctx, &mut out.skipped) {
-                Ok(Some(l)) => out.layers.push(l),
+            match built {
+                Ok(Some(object)) => out.objects.push(object),
                 Ok(None) => {}
-                Err(e) => out.skipped.push(format!("{name}: {e}")),
+                Err((name, e)) => out.skipped.push(format!("{name}: {e}")),
             }
         }
+        out.share_particles();
         out.images = ctx.images;
         Ok(out)
+    }
+}
+
+impl Scene {
+    /// Fits the systems' particle limits into the scene's budget.
+    fn share_particles(&mut self) {
+        let mut systems: Vec<&mut Particles> = self
+            .objects
+            .iter_mut()
+            .filter_map(|o| match o {
+                Object::Particles(p) => Some(p),
+                Object::Layer(_) => None,
+            })
+            .collect();
+        let wanted: Vec<usize> = systems.iter().map(|p| p.max).collect();
+        for (p, max) in systems.iter_mut().zip(particle::budget(&wanted)) {
+            p.max = max;
+        }
     }
 }
 
@@ -309,6 +360,81 @@ fn layer(
     }))
 }
 
+/// Builds one particle object's system; `None` when it or a parent is hidden.
+fn particles(
+    o: &Map<String, Value>,
+    name: &str,
+    file: &str,
+    by_id: &HashMap<i64, &Map<String, Value>>,
+    ctx: &mut Ctx,
+    skipped: &mut Vec<String>,
+) -> io::Result<Option<Particles>> {
+    let props = ctx.props;
+    let Some(world) = world(o, by_id, &props, 0) else {
+        return Ok(None);
+    };
+    let def = ctx
+        .files
+        .json(file)
+        .ok_or_else(|| invalid("particle system is missing"))?;
+    let definition = particle::Definition::parse(&def);
+    if definition.emitters.is_empty() {
+        return Err(invalid(
+            "particle system has no emitter this renderer knows",
+        ));
+    }
+    skipped.extend(
+        definition
+            .unsupported
+            .iter()
+            .map(|u| format!("{name}: {u}")),
+    );
+    let material = def["material"]
+        .as_str()
+        .and_then(|m| ctx.files.json(m))
+        .ok_or_else(|| invalid("material is missing"))?;
+    let mat_pass = &material["passes"][0];
+    let material = pass(mat_pass, &Value::Null, &Value::Null, &Scope::default(), ctx)?;
+    if material
+        .textures
+        .iter()
+        .any(|(_, t)| matches!(t, Input::Buffer(_)))
+    {
+        return Err(invalid("refracting particles are not supported yet"));
+    }
+    let blend = match &mat_pass["blending"] {
+        b if b == "additive" => Blend::Add,
+        _ => Blend::Normal,
+    };
+
+    let over = o.get("instanceoverride").unwrap_or(&Value::Null);
+    let factor = |key| props.float(over.get(key), 1.);
+    let color = match (over.get("colorn"), over.get("color")) {
+        (Some(c), _) => vec3(&props.floats(Some(c), &[1.; 3])),
+        (None, Some(c)) => vec3(&props.floats(Some(c), &[255.; 3])).map(|v| v / 255.),
+        _ => [1.; 3],
+    };
+    let overrides = Overrides {
+        rate: factor("rate"),
+        lifetime: factor("lifetime"),
+        size: factor("size"),
+        speed: factor("speed"),
+        alpha: factor("alpha"),
+        color,
+    };
+    let max =
+        ((definition.max as f32 * factor("count").max(0.)) as usize).min(particle::MAX_PER_SYSTEM);
+    Ok(Some(Particles {
+        name: name.to_owned(),
+        transform: world.0,
+        blend,
+        material,
+        definition,
+        overrides,
+        max,
+    }))
+}
+
 /// Loads an effect from its `effect.json` and the scene's settings for it.
 fn effect(file: &str, instance: &Value, ctx: &mut Ctx) -> io::Result<Effect> {
     let def = ctx
@@ -434,6 +560,15 @@ fn pass(
     {
         let value = ctx.props.float(Some(value), 0.) as i64;
         combos.insert(key.to_uppercase(), value);
+    }
+
+    // Set by the engine: shaders convert one- and two-channel textures by their format.
+    for (unit, input) in &textures {
+        if let Input::Image(n) = input
+            && let Some(img) = ctx.images.get(n)
+        {
+            combos.insert(format!("TEX{unit}FORMAT"), img.format as i64);
+        }
     }
 
     // The renderer blends layers itself; a layer material's own blend reads a frame copy it lacks.

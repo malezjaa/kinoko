@@ -1,4 +1,5 @@
 pub mod config;
+pub mod particle;
 pub mod paths;
 pub mod pkg;
 pub mod project;

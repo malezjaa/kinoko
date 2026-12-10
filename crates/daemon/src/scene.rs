@@ -10,11 +10,13 @@ use std::time::Instant;
 
 use glow::HasContext;
 use kinoko_core::Scaling;
-use kinoko_core::scene::{Blend, Input, Layer, PREVIOUS, Pass, Scene};
+use kinoko_core::scene::{Blend, Input, Layer, Object, PREVIOUS, Particles, Pass, Scene};
 use kinoko_core::tex::Image;
 
 use crate::Result;
 use crate::player::Settings;
+
+mod particles;
 
 /// WE shaders mix `attribute`, `texture2D` and `gl_FragColor` with newer built-ins (`textureLod`,
 /// `inverse`): the compatibility profile has both.
@@ -155,12 +157,19 @@ struct Run {
     steps: Vec<Step>,
 }
 
+/// What the scene draws, back to front.
+enum Item {
+    Layer(Run),
+    Particles(particles::System),
+}
+
 pub struct ScenePlayer {
     gl: glow::Context,
-    vertices: glow::Buffer,
+    /// The quad image layers draw.
+    quad: glow::Buffer,
     programs: Vec<Program>,
     textures: Vec<glow::Texture>,
-    layers: Vec<Run>,
+    items: Vec<Item>,
     /// The copy of the frame `Blend::Mode` layers blend over, and its size.
     frame: Option<(glow::Texture, [i32; 2])>,
     width: f32,
@@ -176,7 +185,7 @@ pub struct ScenePlayer {
 impl ScenePlayer {
     /// Loads the scene beside `file` (its scene.json). The target's GL context must be current.
     pub fn new(file: &Path, settings: Settings) -> Result<Self> {
-        let scene = Scene::load(file, kinoko_core::steam::assets_dir().as_deref())?;
+        let mut scene = Scene::load(file, kinoko_core::steam::assets_dir().as_deref())?;
         for skipped in &scene.skipped {
             eprintln!("{}: left out {skipped}", file.display());
         }
@@ -185,11 +194,11 @@ impl ScenePlayer {
             glow::Context::from_loader_function(|name| crate::gl::get_proc_address(&(), name))
         };
         let mut player = Self {
-            vertices: unsafe { gl.create_buffer()? },
+            quad: unsafe { gl.create_buffer()? },
             gl,
             programs: Vec::new(),
             textures: Vec::new(),
-            layers: Vec::new(),
+            items: Vec::new(),
             frame: None,
             width: scene.width,
             height: scene.height,
@@ -202,14 +211,24 @@ impl ScenePlayer {
         };
         let mut images = HashMap::new();
         let mut cache = HashMap::new();
-        for layer in &scene.layers {
-            if let Some(run) = player.build(layer, &scene.images, &mut images, &mut cache) {
-                player.animated |= run.steps.len() > 1;
-                player.layers.push(run);
-            }
+        for object in std::mem::take(&mut scene.objects) {
+            let item = match object {
+                Object::Layer(layer) => player
+                    .build(&layer, &scene.images, &mut images, &mut cache)
+                    .map(Item::Layer),
+                Object::Particles(system) => player
+                    .particles(system, &scene.images, &mut images, &mut cache)
+                    .map(Item::Particles),
+            };
+            player.animated |= match &item {
+                Some(Item::Layer(run)) => run.steps.len() > 1,
+                Some(Item::Particles(_)) => true,
+                None => false,
+            };
+            player.items.extend(item);
         }
-        if player.layers.is_empty() {
-            return Err("no layer of this scene compiled".into());
+        if player.items.is_empty() {
+            return Err("nothing in this scene compiled".into());
         }
         Ok(player)
     }
@@ -298,7 +317,14 @@ impl ScenePlayer {
                 alloc(self, &mut run, "chain b", 1.)?,
             ]),
         };
-        let first = self.step(material, &layer.material, &[], images, uploaded, &run);
+        let first = self.step(
+            material,
+            &layer.material,
+            &[],
+            images,
+            uploaded,
+            &run.buffers,
+        );
         run.steps.push(Step {
             target: chain.map(|c| c[0]),
             ..first
@@ -319,12 +345,35 @@ impl ScenePlayer {
                     None if last => None,
                     None => Some(chain[out]),
                 };
-                let step = self.step(program, pass, &named, images, uploaded, &run);
+                let step = self.step(program, pass, &named, images, uploaded, &run.buffers);
                 run.steps.push(Step { target, ..step });
             }
             current = out;
         }
         Some(run)
+    }
+
+    /// Compiles a particle system's material and sets up its buffers; `None` when that fails.
+    fn particles(
+        &mut self,
+        system: Particles,
+        images: &HashMap<String, Image>,
+        uploaded: &mut HashMap<String, Tex>,
+        cache: &mut HashMap<(String, String), usize>,
+    ) -> Option<particles::System> {
+        let name = system.name.clone();
+        let file = self.file.display().to_string();
+        let report = |e: &dyn std::fmt::Display| eprintln!("{file}: {name}: particles: {e}");
+        let program = self
+            .program(&system.material, cache)
+            .inspect_err(|e| report(e))
+            .ok()?;
+        let step = self.step(program, &system.material, &[], images, uploaded, &[]);
+        // Seeded by position in the scene: the same scene looks the same each time it loads.
+        let seed = self.items.len() as u64;
+        unsafe { particles::System::new(&self.gl, system, step, seed) }
+            .inspect_err(|e| report(e))
+            .ok()
     }
 
     /// Resolves a pass's textures and constants; the caller sets its target.
@@ -335,7 +384,7 @@ impl ScenePlayer {
         named: &[(String, usize)],
         images: &HashMap<String, Image>,
         uploaded: &mut HashMap<String, Tex>,
-        run: &Run,
+        buffers: &[Buffer],
     ) -> Step {
         let gl = &self.gl;
         let id = self.programs[program].id;
@@ -350,7 +399,7 @@ impl ScenePlayer {
                 Input::Buffer(n) => named
                     .iter()
                     .find(|(b, _)| b == n)
-                    .map(|(_, i)| run.buffers[*i].tex),
+                    .map(|(_, i)| buffers[*i].tex),
                 Input::Image(n) => match uploaded.get(n) {
                     Some(t) => Some(*t),
                     None => images.get(n).and_then(|img| {
@@ -431,23 +480,48 @@ impl ScenePlayer {
             mode: loc("k_Mode"),
             blend: loc("k_Blend"),
         });
-        // Sprite sheets aren't animated yet: the whole texture, unrotated.
         unsafe {
+            // Sprite sheets aren't animated yet: the whole texture, unrotated.
             gl.uniform_4_f32(loc("g_Texture0Rotation").as_ref(), 1., 0., 0., 1.);
+            // Particles face the camera of a flat scene: x right, y up, z out of the screen.
+            for (name, v) in [
+                ("g_OrientationRight", [1., 0., 0.]),
+                ("g_ViewRight", [1., 0., 0.]),
+                ("g_OrientationUp", [0., 1., 0.]),
+                ("g_ViewUp", [0., 1., 0.]),
+                ("g_OrientationForward", [0., 0., 1.]),
+            ] {
+                gl.uniform_3_f32_slice(loc(name).as_ref(), &v);
+            }
         }
         cache.insert(key, self.programs.len() - 1);
         Ok(self.programs.len() - 1)
     }
 
-    /// Draws into the default framebuffer of the current GL context.
+    /// Advances the scene by the time since the last frame, then draws it into the default
+    /// framebuffer of the current GL context.
     pub fn render(&mut self, width: i32, height: i32) {
         let now = Instant::now();
         let dt = now.duration_since(self.last).as_secs_f32().min(MAX_STEP);
         self.last = now;
-        if !self.settings.paused {
-            self.time += dt * self.settings.playback.speed;
-        }
+        let dt = match self.settings.paused {
+            true => 0.,
+            false => dt * self.settings.playback.speed,
+        };
+        self.advance(dt);
+        self.draw(width, height, dt);
+    }
 
+    fn advance(&mut self, dt: f32) {
+        self.time += dt;
+        for item in &mut self.items {
+            if let Item::Particles(system) = item {
+                system.advance(dt);
+            }
+        }
+    }
+
+    fn draw(&mut self, width: i32, height: i32, dt: f32) {
         let (w, h) = (width as f32, height as f32);
         let (sw, sh) = (self.width, self.height);
         // Fill and Fit keep the scene's aspect ratio: one scale for both axes.
@@ -461,27 +535,34 @@ impl ScenePlayer {
         // Scene units, y up, to normalized device coordinates; GL matrices are column-major.
         let (ax, ay) = (2. * sx / w, 2. * sy / h);
         #[rustfmt::skip]
-        let screen_mvp = [
+        let mvp = [
             ax, 0., 0., 0.,
             0., ay, 0., 0.,
             0., 0., 1., 0.,
             -sw / 2. * ax, -sh / 2. * ay, 0., 1.,
         ];
-        if self
-            .layers
-            .iter()
-            .any(|l| matches!(l.blend, Blend::Mode(_)))
-            && self.frame.is_none_or(|(_, size)| size != [width, height])
-        {
+        let blends = self.items.iter().any(|i| match i {
+            Item::Layer(run) => matches!(run.blend, Blend::Mode(_)),
+            Item::Particles(_) => false,
+        });
+        if blends && self.frame.is_none_or(|(_, size)| size != [width, height]) {
             self.frame = unsafe { frame(&self.gl, self.frame.map(|(t, _)| t), [width, height]) }
                 .inspect_err(|e| eprintln!("{}: frame copy: {e}", self.file.display()))
                 .ok()
                 .map(|t| (t, [width, height]));
         }
+        let f = Frame {
+            gl: &self.gl,
+            programs: &self.programs,
+            mvp,
+            size: [width, height],
+            dt,
+            time: self.time,
+            copy: self.frame.map(|(t, _)| t),
+        };
         let gl = &self.gl;
         unsafe {
-            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-            gl.viewport(0, 0, width, height);
+            f.screen();
             gl.disable(glow::SCISSOR_TEST);
             gl.clear_color(0., 0., 0., 1.);
             gl.clear(glow::COLOR_BUFFER_BIT);
@@ -499,97 +580,10 @@ impl ScenePlayer {
             gl.clear(glow::COLOR_BUFFER_BIT);
             gl.disable(glow::SCISSOR_TEST);
 
-            gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vertices));
-            gl.enable_vertex_attrib_array(0);
-            gl.enable_vertex_attrib_array(1);
-            gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, 16, 0);
-            gl.vertex_attrib_pointer_f32(1, 2, glow::FLOAT, false, 16, 8);
-            // Corners are top-left, top-right, bottom-left, bottom-right: a triangle strip.
-            let uvs = [[0., 0.], [1., 0.], [0., 1.], [1., 1.]];
-            for run in &self.layers {
-                for step in &run.steps {
-                    let p = &self.programs[step.program];
-                    gl.use_program(Some(p.id));
-                    let (positions, mvp, mode) = match step.target {
-                        Some(i) => {
-                            // Buffers keep the image's top row first, like uploaded textures.
-                            let b = &run.buffers[i];
-                            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(b.fbo));
-                            gl.viewport(0, 0, b.tex.size[0] as i32, b.tex.size[1] as i32);
-                            gl.disable(glow::BLEND);
-                            (uvs.map(|[u, v]| [u * 2. - 1., v * 2. - 1.]), IDENTITY, 0)
-                        }
-                        None => {
-                            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
-                            gl.viewport(0, 0, width, height);
-                            gl.enable(glow::BLEND);
-                            let (mode, src, dst) = match run.blend {
-                                Blend::Normal => (0, glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA),
-                                Blend::Add => (0, glow::SRC_ALPHA, glow::ONE),
-                                Blend::Screen => (1, glow::ONE_MINUS_DST_COLOR, glow::ONE),
-                                Blend::Multiply => (2, glow::DST_COLOR, glow::ZERO),
-                                Blend::Mode(m) => {
-                                    // Without a frame copy the layer draws as normal.
-                                    let copied = self.frame.map(|(t, _)| {
-                                        gl.active_texture(glow::TEXTURE0 + FRAME_UNIT);
-                                        gl.bind_texture(glow::TEXTURE_2D, Some(t));
-                                        gl.copy_tex_sub_image_2d(
-                                            glow::TEXTURE_2D,
-                                            0,
-                                            0,
-                                            0,
-                                            0,
-                                            0,
-                                            width,
-                                            height,
-                                        );
-                                        gl.disable(glow::BLEND);
-                                        gl.uniform_1_i32(p.blend.as_ref(), m);
-                                    });
-                                    let mode = if copied.is_some() { 3 } else { 0 };
-                                    (mode, glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA)
-                                }
-                            };
-                            gl.blend_func(src, dst);
-                            (run.corners, screen_mvp, mode)
-                        }
-                    };
-                    let mut vertices = [0f32; 16];
-                    for (i, (pos, uv)) in positions.iter().zip(uvs).enumerate() {
-                        vertices[i * 4..][..4].copy_from_slice(&[pos[0], pos[1], uv[0], uv[1]]);
-                    }
-                    let bytes: Vec<u8> = vertices.iter().flat_map(|v| v.to_ne_bytes()).collect();
-                    gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &bytes, glow::STREAM_DRAW);
-
-                    for m in &p.mvp {
-                        gl.uniform_matrix_4_f32_slice(m.as_ref(), false, &mvp);
-                    }
-                    for m in &p.identity {
-                        gl.uniform_matrix_4_f32_slice(Some(m), false, &IDENTITY);
-                    }
-                    for c in &p.centre {
-                        gl.uniform_2_f32(Some(c), 0.5, 0.5);
-                    }
-                    gl.uniform_1_f32(p.time.as_ref(), self.time);
-                    gl.uniform_1_f32(p.frametime.as_ref(), dt);
-                    gl.uniform_3_f32(p.screen.as_ref(), w, h, w / h);
-                    gl.uniform_1_i32(p.mode.as_ref(), mode);
-                    for (loc, v) in &step.constants {
-                        set(gl, loc.as_ref(), v);
-                    }
-                    for &(unit, t) in &step.textures {
-                        gl.active_texture(glow::TEXTURE0 + unit);
-                        gl.bind_texture(glow::TEXTURE_2D, Some(t.id));
-                        let [tw, th] = t.size;
-                        if let Some(r) = p.resolution.get(unit as usize) {
-                            gl.uniform_4_f32(r.as_ref(), tw, th, tw, th);
-                        }
-                        if unit == 0 {
-                            gl.uniform_2_f32(p.texel[0].as_ref(), 1. / tw, 1. / th);
-                            gl.uniform_2_f32(p.texel[1].as_ref(), 0.5 / tw, 0.5 / th);
-                        }
-                    }
-                    gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            for item in &mut self.items {
+                match item {
+                    Item::Layer(run) => f.layer(run, self.quad),
+                    Item::Particles(system) => system.draw(&f),
                 }
             }
             gl.active_texture(glow::TEXTURE0);
@@ -597,6 +591,161 @@ impl ScenePlayer {
             gl.disable(glow::BLEND);
         }
     }
+}
+
+/// What every draw of one frame shares.
+struct Frame<'a> {
+    gl: &'a glow::Context,
+    programs: &'a [Program],
+    /// Scene units to clip space.
+    mvp: [f32; 16],
+    /// The screen's size in pixels.
+    size: [i32; 2],
+    dt: f32,
+    time: f32,
+    /// Where `Blend::Mode` layers copy the frame to.
+    copy: Option<glow::Texture>,
+}
+
+impl Frame<'_> {
+    /// Targets the screen.
+    unsafe fn screen(&self) {
+        let [w, h] = self.size;
+        unsafe {
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            self.gl.viewport(0, 0, w, h);
+        }
+    }
+
+    /// Switches to the step's program.
+    unsafe fn program(&self, step: &Step) -> &Program {
+        let p = &self.programs[step.program];
+        unsafe { self.gl.use_program(Some(p.id)) };
+        p
+    }
+
+    /// Sets the engine's uniforms on the current program, then the step's constants and textures.
+    /// `mode` is how `BLEND_STEP` shapes the output.
+    unsafe fn uniforms(&self, p: &Program, step: &Step, mvp: &[f32; 16], mode: i32) {
+        let gl = self.gl;
+        let [w, h] = self.size.map(|v| v as f32);
+        unsafe {
+            for m in &p.mvp {
+                gl.uniform_matrix_4_f32_slice(m.as_ref(), false, mvp);
+            }
+            for m in &p.identity {
+                gl.uniform_matrix_4_f32_slice(Some(m), false, &IDENTITY);
+            }
+            for c in &p.centre {
+                gl.uniform_2_f32(Some(c), 0.5, 0.5);
+            }
+            gl.uniform_1_f32(p.time.as_ref(), self.time);
+            gl.uniform_1_f32(p.frametime.as_ref(), self.dt);
+            gl.uniform_3_f32(p.screen.as_ref(), w, h, w / h);
+            gl.uniform_1_i32(p.mode.as_ref(), mode);
+            for (loc, v) in &step.constants {
+                set(gl, loc.as_ref(), v);
+            }
+            for &(unit, t) in &step.textures {
+                gl.active_texture(glow::TEXTURE0 + unit);
+                gl.bind_texture(glow::TEXTURE_2D, Some(t.id));
+                let [tw, th] = t.size;
+                if let Some(r) = p.resolution.get(unit as usize) {
+                    gl.uniform_4_f32(r.as_ref(), tw, th, tw, th);
+                }
+                if unit == 0 {
+                    gl.uniform_2_f32(p.texel[0].as_ref(), 1. / tw, 1. / th);
+                    gl.uniform_2_f32(p.texel[1].as_ref(), 0.5 / tw, 0.5 / th);
+                }
+            }
+        }
+    }
+
+    /// Runs an image layer's steps: into its buffers, and the last onto the screen.
+    unsafe fn layer(&self, run: &Run, quad: glow::Buffer) {
+        let gl = self.gl;
+        // Corners are top-left, top-right, bottom-left, bottom-right: a triangle strip.
+        let uvs = [[0., 0.], [1., 0.], [0., 1.], [1., 1.]];
+        unsafe {
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(quad));
+            layout(gl, &[2, 2]);
+            for step in &run.steps {
+                let p = self.program(step);
+                let (positions, mvp, mode) = match step.target {
+                    Some(i) => {
+                        // Buffers keep the image's top row first, like uploaded textures.
+                        let b = &run.buffers[i];
+                        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(b.fbo));
+                        gl.viewport(0, 0, b.tex.size[0] as i32, b.tex.size[1] as i32);
+                        gl.disable(glow::BLEND);
+                        (uvs.map(|[u, v]| [u * 2. - 1., v * 2. - 1.]), IDENTITY, 0)
+                    }
+                    None => {
+                        self.screen();
+                        let mode = match (run.blend, self.copy) {
+                            (Blend::Mode(m), Some(copy)) => {
+                                let [w, h] = self.size;
+                                gl.active_texture(glow::TEXTURE0 + FRAME_UNIT);
+                                gl.bind_texture(glow::TEXTURE_2D, Some(copy));
+                                gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
+                                gl.disable(glow::BLEND);
+                                gl.uniform_1_i32(p.blend.as_ref(), m);
+                                3
+                            }
+                            (blend, _) => blend_func(gl, blend),
+                        };
+                        (run.corners, self.mvp, mode)
+                    }
+                };
+                let mut vertices = [0f32; 16];
+                for (i, (pos, uv)) in positions.iter().zip(uvs).enumerate() {
+                    vertices[i * 4..][..4].copy_from_slice(&[pos[0], pos[1], uv[0], uv[1]]);
+                }
+                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(&vertices), glow::STREAM_DRAW);
+                self.uniforms(p, step, &mvp, mode);
+                gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+            }
+        }
+    }
+}
+
+/// Turns on GL blending for `blend` and returns the `BLEND_STEP` mode its colour needs. A
+/// `Blend::Mode` without a frame copy draws as normal.
+unsafe fn blend_func(gl: &glow::Context, blend: Blend) -> i32 {
+    let (mode, src, dst) = match blend {
+        Blend::Normal | Blend::Mode(_) => (0, glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA),
+        Blend::Add => (0, glow::SRC_ALPHA, glow::ONE),
+        Blend::Screen => (1, glow::ONE_MINUS_DST_COLOR, glow::ONE),
+        Blend::Multiply => (2, glow::DST_COLOR, glow::ZERO),
+    };
+    unsafe {
+        gl.enable(glow::BLEND);
+        gl.blend_func(src, dst);
+    }
+    mode
+}
+
+/// Points attributes 0, 1, ... at consecutive float groups of these sizes in the bound array
+/// buffer, and turns the rest off.
+unsafe fn layout(gl: &glow::Context, sizes: &[i32]) {
+    let stride = sizes.iter().sum::<i32>() * 4;
+    let mut offset = 0;
+    unsafe {
+        for (i, &n) in sizes.iter().enumerate() {
+            gl.enable_vertex_attrib_array(i as u32);
+            gl.vertex_attrib_pointer_f32(i as u32, n, glow::FLOAT, false, stride, offset);
+            offset += n * 4;
+        }
+        for i in sizes.len()..particles::ATTRIBUTES.len() {
+            gl.disable_vertex_attrib_array(i as u32);
+        }
+    }
+}
+
+/// The bytes of floats, for uploading.
+fn bytes(v: &[f32]) -> &[u8] {
+    // SAFETY: f32 has no padding or invalid bit patterns, and u8 needs no alignment.
+    unsafe { std::slice::from_raw_parts(v.as_ptr().cast(), std::mem::size_of_val(v)) }
 }
 
 /// Renders `file` at `time` seconds into a binary PPM, without a compositor. For checking scenes
@@ -609,15 +758,18 @@ pub fn snapshot(file: &Path, out: &Path, time: f32, [w, h]: [i32; 2]) -> Result<
         paused: false,
     };
     let mut player = ScenePlayer::new(file, settings)?;
-    // Loaded again only to report how many effects the scene asked for.
+    // Loaded again only to report what the scene asked for.
     let scene = Scene::load(file, kinoko_core::steam::assets_dir().as_deref())?;
-    let effects: usize = scene.layers.iter().map(|l| l.effects.len()).sum();
-    eprintln!(
-        "snapshot: {} layers, {effects} effects built",
-        scene.layers.len()
-    );
-    player.time = time;
-    player.render(w, h);
+    let (mut layers, mut effects, mut systems) = (0, 0, 0);
+    for o in &scene.objects {
+        match o {
+            Object::Layer(l) => (layers, effects) = (layers + 1, effects + l.effects.len()),
+            Object::Particles(_) => systems += 1,
+        }
+    }
+    eprintln!("snapshot: {layers} layers, {effects} effects built, {systems} particle systems");
+    player.advance(time);
+    player.draw(w, h, 0.);
     let mut rgba = vec![0u8; (w * h * 4) as usize];
     unsafe {
         player.gl.read_pixels(
@@ -669,9 +821,16 @@ impl Drop for ScenePlayer {
             for t in &self.textures {
                 gl.delete_texture(*t);
             }
-            for b in self.layers.iter().flat_map(|l| &l.buffers) {
-                gl.delete_framebuffer(b.fbo);
-                gl.delete_texture(b.tex.id);
+            for item in &self.items {
+                match item {
+                    Item::Layer(run) => {
+                        for b in &run.buffers {
+                            gl.delete_framebuffer(b.fbo);
+                            gl.delete_texture(b.tex.id);
+                        }
+                    }
+                    Item::Particles(system) => system.delete(gl),
+                }
             }
             for p in &self.programs {
                 gl.delete_program(p.id);
@@ -679,7 +838,7 @@ impl Drop for ScenePlayer {
             if let Some((t, _)) = self.frame {
                 gl.delete_texture(t);
             }
-            gl.delete_buffer(self.vertices);
+            gl.delete_buffer(self.quad);
         }
     }
 }
@@ -703,8 +862,10 @@ unsafe fn link(gl: &glow::Context, vertex: &str, fragment: &str) -> Result<glow:
             gl.attach_shader(program, shader);
             gl.delete_shader(shader);
         }
-        gl.bind_attrib_location(program, 0, "a_Position");
         gl.bind_attrib_location(program, 1, "a_TexCoord");
+        for (i, (name, _)) in particles::ATTRIBUTES.iter().enumerate() {
+            gl.bind_attrib_location(program, i as u32, name);
+        }
         gl.link_program(program);
         if !gl.get_program_link_status(program) {
             let log = errors(&gl.get_program_info_log(program));

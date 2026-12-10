@@ -13,6 +13,9 @@ pub struct Image {
     pub rgba: Vec<u8>,
     /// Sample with clamped rather than repeating coordinates.
     pub clamp: bool,
+    /// WE's pixel format number. Shaders branch on it (`TEX0FORMAT`): R8 (9) and RG88 (8) keep
+    /// their channels in red and green, as a GPU samples them.
+    pub format: u32,
 }
 
 const RGBA8888: u32 = 0;
@@ -110,11 +113,20 @@ pub fn decode(data: &[u8]) -> io::Result<Image> {
         let img = image::load_from_memory(&bytes)
             .map_err(io::Error::other)?
             .to_rgba8();
+        let mut rgba = img.as_raw().clone();
+        // Grey (and alpha) images in a one- or two-channel texture: lay them out as raw ones.
+        if matches!(format, R8 | RG88) {
+            for px in rgba.as_chunks_mut::<4>().0 {
+                let second = if format == RG88 { px[3] } else { 0 };
+                *px = [px[0], second, 0, 255];
+            }
+        }
         Image {
             width: img.width(),
             height: img.height(),
-            rgba: img.into_raw(),
+            rgba,
             clamp: false,
+            format,
         }
     } else {
         to_rgba(format, mip.width, mip.height, &bytes)?
@@ -164,6 +176,7 @@ fn crop(img: &Image, [x, y, w, h]: [f32; 4]) -> Image {
         height: y1 - y0,
         rgba,
         clamp: false,
+        format: img.format,
     }
 }
 
@@ -198,6 +211,7 @@ fn to_rgba(format: u32, width: u32, height: u32, data: &[u8]) -> io::Result<Imag
         height,
         rgba,
         clamp: false,
+        format,
     })
 }
 
@@ -342,6 +356,7 @@ mod tests {
             height: 2,
             rgba: (0..16).collect(),
             clamp: false,
+            format: RGBA8888,
         };
         assert_eq!(crop(&img, [1., 1., 5., 5.]).rgba, [12, 13, 14, 15]);
     }

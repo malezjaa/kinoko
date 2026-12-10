@@ -114,3 +114,40 @@ pub fn get_proc_address(_: &(), name: &str) -> *mut c_void {
         .get_proc_address(name)
         .map_or(std::ptr::null_mut(), |f| f as *mut c_void)
 }
+
+/// Makes a GL context current on an offscreen pbuffer, for rendering without a compositor.
+/// It lives until the process exits.
+pub fn headless(width: i32, height: i32) -> Result<()> {
+    let api = &egl::API;
+    // Through the compositor's display, EGL picks the GPU driver the daemon would use.
+    let conn = Connection::connect_to_env()?;
+    let display = unsafe { api.get_display(conn.backend().display_ptr() as *mut c_void) }
+        .ok_or("no EGL display")?;
+    std::mem::forget(conn);
+    api.initialize(display)?;
+    api.bind_api(egl::OPENGL_API)?;
+    let attrs = [
+        egl::SURFACE_TYPE,
+        egl::PBUFFER_BIT,
+        egl::RENDERABLE_TYPE,
+        egl::OPENGL_BIT,
+        egl::RED_SIZE,
+        8,
+        egl::GREEN_SIZE,
+        8,
+        egl::BLUE_SIZE,
+        8,
+        egl::NONE,
+    ];
+    let config = api
+        .choose_first_config(display, &attrs)?
+        .ok_or("no EGL config")?;
+    let context = api.create_context(display, config, None, &[egl::NONE])?;
+    let surface = api.create_pbuffer_surface(
+        display,
+        config,
+        &[egl::WIDTH, width, egl::HEIGHT, height, egl::NONE],
+    )?;
+    api.make_current(display, Some(surface), Some(surface), Some(context))?;
+    Ok(())
+}

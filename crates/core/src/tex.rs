@@ -11,6 +11,8 @@ pub struct Image {
     pub height: u32,
     /// Rows top to bottom.
     pub rgba: Vec<u8>,
+    /// Sample with clamped rather than repeating coordinates.
+    pub clamp: bool,
 }
 
 const RGBA8888: u32 = 0;
@@ -21,6 +23,7 @@ const RG88: u32 = 8;
 const R8: u32 = 9;
 /// The texture is a sprite sheet with a frame table after the images.
 const FLAG_GIF: u32 = 4;
+const FLAG_CLAMP: u32 = 2;
 /// The image data is an MP4 video.
 const FLAG_VIDEO: u32 = 32;
 /// Bounds untrusted sizes before allocating.
@@ -111,11 +114,15 @@ pub fn decode(data: &[u8]) -> io::Result<Image> {
             width: img.width(),
             height: img.height(),
             rgba: img.into_raw(),
+            clamp: false,
         }
     } else {
         to_rgba(format, mip.width, mip.height, &bytes)?
     };
-    Ok(crop(&full, rect))
+    Ok(Image {
+        clamp: flags & FLAG_CLAMP != 0,
+        ..crop(&full, rect)
+    })
 }
 
 /// Reads the sprite-sheet frame table and returns the first frame's image and rectangle.
@@ -156,6 +163,7 @@ fn crop(img: &Image, [x, y, w, h]: [f32; 4]) -> Image {
         width: x1 - x0,
         height: y1 - y0,
         rgba,
+        clamp: false,
     }
 }
 
@@ -173,22 +181,23 @@ fn to_rgba(format: u32, width: u32, height: u32, data: &[u8]) -> io::Result<Imag
     let data = data
         .get(..needed)
         .ok_or_else(|| invalid("texture data too short"))?;
-    // R8 and RG88 expand the way WE's shaders read them: a mask, and grey plus alpha.
+    // R8 and RG88 hold masks, flow and normal maps: shaders read them as GPUs sample them.
     let rgba = match format {
         RGBA8888 => data.to_vec(),
         RG88 => data
             .as_chunks::<2>()
             .0
             .iter()
-            .flat_map(|[l, a]| [*l, *l, *l, *a])
+            .flat_map(|[r, g]| [*r, *g, 0, 255])
             .collect(),
-        R8 => data.iter().flat_map(|&a| [255, 255, 255, a]).collect(),
+        R8 => data.iter().flat_map(|&r| [r, 0, 0, 255]).collect(),
         _ => decode_dxt(format, width, height, data),
     };
     Ok(Image {
         width,
         height,
         rgba,
+        clamp: false,
     })
 }
 
@@ -299,9 +308,9 @@ mod tests {
     #[test]
     fn raw_formats() {
         let img = decode(&tex(R8, 2, 1, &[0, 200])).unwrap();
-        assert_eq!(img.rgba, [255, 255, 255, 0, 255, 255, 255, 200]);
+        assert_eq!(img.rgba, [0, 0, 0, 255, 200, 0, 0, 255]);
         let img = decode(&tex(RG88, 1, 1, &[10, 20])).unwrap();
-        assert_eq!(img.rgba, [10, 10, 10, 20]);
+        assert_eq!(img.rgba, [10, 20, 0, 255]);
         assert!(decode(&tex(RGBA8888, 2, 2, &[0; 8])).is_err());
     }
 
@@ -332,6 +341,7 @@ mod tests {
             width: 2,
             height: 2,
             rgba: (0..16).collect(),
+            clamp: false,
         };
         assert_eq!(crop(&img, [1., 1., 5., 5.]).rgba, [12, 13, 14, 15]);
     }

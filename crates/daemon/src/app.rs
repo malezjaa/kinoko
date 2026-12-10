@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use kinoko_core::{Config, Kind, Wallpaper, state};
 use smithay_client_toolkit::{
@@ -11,7 +12,11 @@ use smithay_client_toolkit::{
     dispatch2::Dispatch2,
     output::{OutputHandler, OutputInfo, OutputState},
     reexports::{
-        calloop::ping::Ping,
+        calloop::{
+            LoopHandle,
+            ping::Ping,
+            timer::{TimeoutAction, Timer},
+        },
         client::{
             Connection, Proxy, QueueHandle,
             globals::GlobalList,
@@ -36,6 +41,9 @@ use smithay_client_toolkit::{
 use crate::Result;
 use crate::gl::{Egl, Target};
 use crate::player::{Renderer, Settings};
+
+/// Animated scenes redraw at most this often.
+const FRAME: Duration = Duration::from_millis(1000 / 30);
 
 /// What an output should be showing.
 #[derive(Clone)]
@@ -91,7 +99,7 @@ impl Surface {
             self.dirty = true;
             return;
         }
-        let (Some(target), Some(player)) = (&self.target, &self.player) else {
+        let (Some(target), Some(player)) = (&self.target, &mut self.player) else {
             return;
         };
         self.dirty = false;
@@ -135,6 +143,9 @@ pub struct App {
     wl_display: *mut c_void,
     qh: QueueHandle<App>,
     wake: Ping,
+    handle: LoopHandle<'static, App>,
+    /// True while the frame timer for animated scenes is armed.
+    ticking: bool,
     config: Config,
     surfaces: Vec<Surface>,
 }
@@ -145,6 +156,7 @@ impl App {
         globals: &GlobalList,
         qh: QueueHandle<App>,
         wake: Ping,
+        handle: LoopHandle<'static, App>,
     ) -> Result<Self> {
         Ok(Self {
             registry: RegistryState::new(globals),
@@ -156,6 +168,8 @@ impl App {
             wl_display: conn.backend().display_ptr() as *mut c_void,
             qh,
             wake,
+            handle,
+            ticking: false,
             config: load_config().unwrap_or_default(),
             surfaces: Vec::new(),
         })
@@ -175,6 +189,38 @@ impl App {
             if s.player.as_ref().is_some_and(Renderer::wants_frame) {
                 s.draw(&qh);
             }
+        }
+    }
+
+    /// Arms the frame timer if some surface shows an animated scene. It disarms itself once none do.
+    fn start_ticking(&mut self) {
+        let animated = self
+            .surfaces
+            .iter()
+            .any(|s| s.player.as_ref().is_some_and(Renderer::animated));
+        if self.ticking || !animated {
+            return;
+        }
+        let timer = self
+            .handle
+            .insert_source(Timer::from_duration(FRAME), |_, _, app| {
+                let qh = app.qh.clone();
+                let mut any = false;
+                for s in &mut app.surfaces {
+                    if s.player.as_ref().is_some_and(Renderer::animated) {
+                        any = true;
+                        s.draw(&qh);
+                    }
+                }
+                app.ticking = any;
+                match any {
+                    true => TimeoutAction::ToDuration(FRAME),
+                    false => TimeoutAction::Drop,
+                }
+            });
+        match timer {
+            Ok(_) => self.ticking = true,
+            Err(e) => eprintln!("frame timer: {e}"),
         }
     }
 
@@ -236,6 +282,7 @@ impl App {
                 self.surfaces.push(self.create_surface(output, job));
             }
         }
+        self.start_ticking();
         self.publish_state();
     }
 
@@ -378,6 +425,7 @@ impl LayerShellHandler for App {
         }
         s.size = size;
         s.draw(qh);
+        self.start_ticking();
     }
 }
 

@@ -179,12 +179,17 @@ impl Renderer {
         }
     }
 
-    /// Scenes are still for now, so only mpv asks for new frames.
+    /// mpv asks for new frames itself; animated scenes are drawn on the app's tick instead.
     pub fn wants_frame(&self) -> bool {
         matches!(self, Self::Mpv(p) if p.wants_frame())
     }
 
-    pub fn render(&self, width: i32, height: i32) -> Result<()> {
+    /// True for a scene that changes over time and isn't paused.
+    pub fn animated(&self) -> bool {
+        matches!(self, Self::Scene(s) if s.animated())
+    }
+
+    pub fn render(&mut self, width: i32, height: i32) -> Result<()> {
         match self {
             Self::Mpv(p) => p.render(width, height),
             Self::Scene(s) => {

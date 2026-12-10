@@ -32,6 +32,13 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<()> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [flag, file, out, rest @ ..] = &args[..]
+        && flag == "--snapshot"
+    {
+        let time = rest.first().and_then(|t| t.parse().ok()).unwrap_or(0.);
+        return scene::snapshot(file.as_ref(), out.as_ref(), time, [1920, 1080]);
+    }
     let Some(_lock) = state::acquire_lock()? else {
         eprintln!("kinoko-daemon: already running");
         return Ok(());
@@ -107,7 +114,7 @@ fn run() -> Result<()> {
         .inspect_err(|e| eprintln!("tray: {e}"))
         .ok();
 
-    let mut app = App::new(&conn, &globals, qh, wake)?;
+    let mut app = App::new(&conn, &globals, qh, wake, handle)?;
     event_loop.run(None, &mut app, |_| {})?;
     Ok(())
 }

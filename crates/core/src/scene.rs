@@ -1,4 +1,4 @@
-//! Wallpaper Engine scenes, reduced to what a still frame needs: textured and solid quads.
+//! Wallpaper Engine scenes, reduced to layers: a quad, its material's shader, and its effects.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -6,9 +6,10 @@ use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use crate::pkg::{Package, invalid};
+use crate::shader;
 use crate::tex::{self, Image};
 
 pub struct Scene {
@@ -18,19 +19,58 @@ pub struct Scene {
     pub clear: [f32; 3],
     /// Back to front.
     pub layers: Vec<Layer>,
-    /// Layers that were left out, and why.
+    /// Textures the passes sample, by name. Empty when loaded without decoding.
+    pub images: HashMap<String, Image>,
+    /// Layers and effects that were left out, and why.
     pub skipped: Vec<String>,
 }
 
 pub struct Layer {
-    /// `None` draws a solid quad in `tint`.
-    pub image: Option<Image>,
+    pub name: String,
+    /// A plain colour, usually a canvas for its effects.
+    pub solid: bool,
     /// Top-left, top-right, bottom-left, bottom-right, in scene units.
     pub corners: [[f32; 2]; 4],
-    /// Multiplies the texture; alpha includes the layer's opacity.
-    pub tint: [f32; 4],
     pub blend: Blend,
+    /// Pixel size of the buffers its effects run in.
+    pub size: [u32; 2],
+    /// Draws the layer with its material's own shader.
+    pub material: Pass,
+    /// Applied in order to the material's output.
+    pub effects: Vec<Effect>,
 }
+
+pub struct Effect {
+    pub name: String,
+    /// Buffers the passes render into besides the output: name, and how many times smaller
+    /// than the layer.
+    pub buffers: Vec<(String, f32)>,
+    pub passes: Vec<Pass>,
+}
+
+/// One draw with a WE shader.
+pub struct Pass {
+    /// GLSL bodies, without a `#version` line.
+    pub vertex: String,
+    pub fragment: String,
+    /// Uniform values, each sized to its GLSL type.
+    pub constants: Vec<(String, Vec<f32>)>,
+    /// Texture unit, and what it samples.
+    pub textures: Vec<(u32, Input)>,
+    /// One of the effect's buffers; `None` writes the effect's (or the layer's) output.
+    pub target: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Input {
+    /// A texture in `Scene::images`.
+    Image(String),
+    /// [`PREVIOUS`] or one of the effect's buffers.
+    Buffer(String),
+}
+
+/// The buffer an effect reads its input from.
+pub const PREVIOUS: &str = "previous";
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Blend {
@@ -58,7 +98,7 @@ impl Scene {
         Self::read(file, assets, false).is_ok_and(|s| !s.layers.is_empty())
     }
 
-    /// With `decode` off, textured layers come back without their image.
+    /// With `decode` off, no textures are read.
     fn read(file: &Path, assets: Option<&Path>, decode: bool) -> io::Result<Self> {
         let dir = file
             .parent()
@@ -104,11 +144,18 @@ impl Scene {
             .filter_map(|o| Some((o.get("id")?.as_i64()?, *o)))
             .collect();
 
+        let mut ctx = Ctx {
+            files,
+            props,
+            decode,
+            images: HashMap::new(),
+        };
         let mut out = Self {
             width: size("width", 1920.),
             height: size("height", 1080.),
             clear: vec3(&props.floats(general.get("clearcolor"), &[0., 0., 0.])),
             layers: Vec::new(),
+            images: HashMap::new(),
             skipped: Vec::new(),
         };
         for o in &objects {
@@ -116,109 +163,109 @@ impl Scene {
                 continue;
             };
             let name = o.get("name").and_then(Value::as_str).unwrap_or(model_name);
-            match layer(o, model_name, &by_id, &props, files, decode) {
+            match layer(o, name, model_name, &by_id, &mut ctx, &mut out.skipped) {
                 Ok(Some(l)) => out.layers.push(l),
                 Ok(None) => {}
                 Err(e) => out.skipped.push(format!("{name}: {e}")),
             }
         }
+        out.images = ctx.images;
         Ok(out)
     }
 }
 
-/// Builds one image object's quad; `None` for hidden layers and ones that only matter with effects.
+/// What building passes needs besides the JSON at hand.
+struct Ctx<'a> {
+    files: &'a Files,
+    props: Props<'a>,
+    decode: bool,
+    images: HashMap<String, Image>,
+}
+
+/// Where a pass's material lives, and the buffers it may name.
+#[derive(Default)]
+struct Scope<'a> {
+    /// The effect's folder: its files may sit there instead of at the root.
+    dir: &'a str,
+    /// Texture units bound to buffers.
+    binds: &'a [(u32, String)],
+    buffers: &'a [(String, f32)],
+    /// Effect passes read [`PREVIOUS`] on unit 0 unless told otherwise.
+    effect: bool,
+}
+
+/// Builds one image object's layer; `None` for hidden layers and ones that only matter with effects.
 fn layer(
     o: &Map<String, Value>,
+    name: &str,
     model_name: &str,
     by_id: &HashMap<i64, &Map<String, Value>>,
-    props: &Props,
-    files: &Files,
-    decode: bool,
+    ctx: &mut Ctx,
+    skipped: &mut Vec<String>,
 ) -> io::Result<Option<Layer>> {
-    let Some(world) = world(o, by_id, props, 0) else {
+    let props = ctx.props;
+    let Some(world) = world(o, by_id, &props, 0) else {
         return Ok(None);
     };
-    let model = files
+    let model = ctx
+        .files
         .json(model_name)
         .ok_or_else(|| invalid("model is missing"))?;
-    // Fullscreen and passthrough layers redraw the frame through effects; alone they change nothing.
+    // shortcut: fullscreen and passthrough layers run effects over everything drawn before them;
+    // they need a copy of the frame so far, which comes after the per-layer pipeline.
     if model["fullscreen"] == true || model["passthrough"] == true {
         return Ok(None);
     }
     let material = model["material"]
         .as_str()
-        .and_then(|m| files.json(m))
+        .and_then(|m| ctx.files.json(m))
         .ok_or_else(|| invalid("material is missing"))?;
-    let pass = &material["passes"][0];
-    // Only WE's stock image shaders are emulated; custom ones read textures as masks or flow maps.
-    let shader = pass["shader"].as_str().unwrap_or_default();
-    if !matches!(
-        shader,
-        "genericimage" | "genericimage2" | "genericimage3" | "genericimage4" | "flat"
-    ) {
-        return Err(invalid(&format!("custom shader {shader}")));
-    }
-    let effects = o.get("effects").and_then(Value::as_array);
-    let has_effect = |name: &str| {
-        effects.is_some_and(|e| {
-            e.iter()
-                .any(|e| e["file"].as_str().is_some_and(|f| f.contains(name)))
-        })
-    };
-    // A colour key's black or green background would show as a box.
-    if has_effect("/colorkey/") {
-        return Err(invalid("needs its colorkey effect"));
-    }
+    let mat_pass = &material["passes"][0];
 
-    let image = match model["solidlayer"] == true {
-        // A solid with effects is a canvas for them (audio bars, gradients), not a fill.
-        true if effects.is_some_and(|e| !e.is_empty()) => {
-            return Err(invalid("solid layer drawn by its effects"));
-        }
-        true => None,
-        false => {
-            let texture = pass["textures"][0]
-                .as_str()
-                .filter(|t| !t.starts_with("_rt_"))
-                .ok_or_else(|| invalid("no texture"))?;
-            match decode {
-                true => {
-                    let data = files
-                        .read(&format!("materials/{texture}.tex"))
-                        .ok_or_else(|| invalid("texture is missing"))?;
-                    Some(tex::decode(&data)?)
-                }
-                false => None,
-            }
-        }
-    };
-    let natural = image
-        .as_ref()
+    let color = vec3(&props.floats(o.get("color"), &[1., 1., 1.]));
+    let brightness = props.float(o.get("brightness"), 1.);
+    let alpha = props.float(o.get("alpha"), 1.);
+    // The stock image shaders take alpha and brightness under these material keys.
+    let object = json!({"Alpha": alpha, "Brightness": brightness});
+    let mut material = pass(mat_pass, &Value::Null, &object, &Scope::default(), ctx)?;
+    if material
+        .textures
+        .iter()
+        .any(|(_, t)| matches!(t, Input::Buffer(_)))
+    {
+        return Err(invalid("material reads a render target"));
+    }
+    // Set by the engine rather than the material: genericimage's versioned colour, and flat's.
+    let [r, g, b] = color.map(|c| c * brightness);
+    material.constants.extend([
+        ("g_Color4".to_owned(), vec![r, g, b, alpha]),
+        ("g_Color".to_owned(), color.to_vec()),
+        ("g_Alpha".to_owned(), vec![alpha]),
+    ]);
+
+    let natural = material
+        .textures
+        .iter()
+        .find_map(|(unit, t)| match t {
+            Input::Image(n) if *unit == 0 => ctx.images.get(n),
+            _ => None,
+        })
         .map_or([1., 1.], |i| [i.width as f32, i.height as f32]);
     let [w, h] = vec2(&props.floats(o.get("size"), &natural));
     if w <= 0. || h <= 0. {
         return Err(invalid("layer has no size"));
     }
     let corners = [[-w, h], [w, h], [-w, -h], [w, -h]].map(|[x, y]| world.apply([x / 2., y / 2.]));
-
-    let color = vec3(&props.floats(o.get("color"), &[1., 1., 1.]));
-    let brightness = props.float(o.get("brightness"), 1.);
-    // genericimage2 only takes the layer colour in its versioned form.
-    let combos = pass["combos"].as_object();
-    let versioned = combos.is_some_and(|c| c.keys().any(|k| k.eq_ignore_ascii_case("version")));
-    let color = match shader == "genericimage2" && !versioned {
-        true => [1., 1., 1.],
-        false => color,
+    // Effects run at the texture's resolution; solid layers have none and use their size.
+    let [bw, bh] = match natural {
+        [1., 1.] => [w, h],
+        n => n,
     };
-    let tint = [
-        color[0] * brightness,
-        color[1] * brightness,
-        color[2] * brightness,
-        props.float(o.get("alpha"), 1.),
-    ];
+    let size = [bw, bh].map(|v| (v.round() as u32).clamp(1, 8192));
+
     let blend = match (
         props.float(o.get("colorBlendMode"), 0.) as i32,
-        &pass["blending"],
+        &mat_pass["blending"],
     ) {
         (9 | 31, _) => Blend::Add,
         (0, b) if b == "additive" => Blend::Add,
@@ -228,12 +275,221 @@ fn layer(
         // shortcut: the other modes need a copy of the background, which comes with the effect pipeline.
         (mode, _) => return Err(invalid(&format!("blend mode {mode} is not supported yet"))),
     };
+
+    let mut effects = Vec::new();
+    for e in o
+        .get("effects")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if !props.bool(e.get("visible"), true) {
+            continue;
+        }
+        let file = e["file"].as_str().unwrap_or_default();
+        match effect(file, e, ctx) {
+            Ok(fx) => effects.push(fx),
+            // A solid is a canvas for its effects (audio bars, gradients); alone it's a box.
+            Err(err) if model["solidlayer"] == true => {
+                return Err(invalid(&format!("solid layer lost effect {file}: {err}")));
+            }
+            Err(err) => skipped.push(format!("{name}: effect {file}: {err}")),
+        }
+    }
     Ok(Some(Layer {
-        image,
+        name: name.to_owned(),
+        solid: model["solidlayer"] == true,
         corners,
-        tint,
         blend,
+        size,
+        material,
+        effects,
     }))
+}
+
+/// Loads an effect from its `effect.json` and the scene's settings for it.
+fn effect(file: &str, instance: &Value, ctx: &mut Ctx) -> io::Result<Effect> {
+    let def = ctx
+        .files
+        .json(file)
+        .ok_or_else(|| invalid("effect is missing"))?;
+    let dir = file.rsplit_once('/').map_or("", |(d, _)| d);
+    let buffers: Vec<(String, f32)> = def["fbos"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| {
+            let scale = f["scale"].as_f64().unwrap_or(1.).max(1.) as f32;
+            Some((f["name"].as_str()?.to_owned(), scale))
+        })
+        .collect();
+    let known = |n: &str| n == PREVIOUS || buffers.iter().any(|(b, _)| b == n);
+    let mut passes = Vec::new();
+    for (i, p) in def["passes"].as_array().into_iter().flatten().enumerate() {
+        if p.get("command").is_some() {
+            return Err(invalid("copy commands are not supported yet"));
+        }
+        let material = p["material"]
+            .as_str()
+            .and_then(|m| ctx.files.json_in(m, dir))
+            .ok_or_else(|| invalid("material is missing"))?;
+        let binds: Vec<(u32, String)> = p["bind"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|b| Some((b["index"].as_u64()? as u32, b["name"].as_str()?.to_owned())))
+            .collect();
+        let scope = Scope {
+            dir,
+            binds: &binds,
+            buffers: &buffers,
+            effect: true,
+        };
+        let mut pass = pass(
+            &material["passes"][0],
+            &instance["passes"][i],
+            &Value::Null,
+            &scope,
+            ctx,
+        )?;
+        pass.target = p["target"].as_str().map(str::to_owned);
+        let names = pass.textures.iter().filter_map(|(_, t)| match t {
+            Input::Buffer(n) => Some(n),
+            Input::Image(_) => None,
+        });
+        if let Some(n) = names.chain(&pass.target).find(|n| !known(n)) {
+            return Err(invalid(&format!("needs render target {n}")));
+        }
+        passes.push(pass);
+    }
+    if passes.is_empty() {
+        return Err(invalid("effect has no passes"));
+    }
+    Ok(Effect {
+        name: file.to_owned(),
+        buffers,
+        passes,
+    })
+}
+
+/// Builds a draw from a material pass, with the scene's per-instance settings on top.
+/// `fallback` holds values for material keys neither of them sets.
+fn pass(
+    mat: &Value,
+    instance: &Value,
+    fallback: &Value,
+    scope: &Scope,
+    ctx: &mut Ctx,
+) -> io::Result<Pass> {
+    let shader_name = mat["shader"]
+        .as_str()
+        .ok_or_else(|| invalid("material has no shader"))?;
+    let files = ctx.files;
+    let source = shader::Source::load(shader_name, &|n| {
+        let bytes = files.read_in(&format!("shaders/{n}"), scope.dir)?;
+        String::from_utf8(bytes).ok()
+    })?;
+    let uniforms = source.uniforms();
+    let mut combos = source.combos();
+
+    let mut textures = Vec::new();
+    for unit in 0..8u32 {
+        let meta = uniforms
+            .iter()
+            .find(|u| u.name == format!("g_Texture{unit}"))
+            .map(|u| &u.meta);
+        let named = [instance, mat]
+            .iter()
+            .find_map(|v| v["textures"][unit as usize].as_str());
+        let bound = scope.binds.iter().find(|(i, _)| *i == unit);
+        let input = match (bound, named) {
+            (Some((_, b)), _) => Input::Buffer(b.clone()),
+            (None, Some(n)) => ctx.input(n, scope)?,
+            (None, None) if unit == 0 && scope.effect => Input::Buffer(PREVIOUS.to_owned()),
+            // A default that can't be had (a render target the shader only reads behind a combo)
+            // stays unbound.
+            (None, None) => match meta.and_then(|m| m["default"].as_str()) {
+                Some(n) => match ctx.input(n, scope) {
+                    Ok(Input::Image(i)) => Input::Image(i),
+                    _ => continue,
+                },
+                None => continue,
+            },
+        };
+        // Textures the scene picked switch on the shader's code for them.
+        if (bound.is_some() || named.is_some())
+            && let Some(combo) = meta.and_then(|m| m["combo"].as_str())
+        {
+            combos.insert(combo.to_owned(), 1);
+        }
+        textures.push((unit, input));
+    }
+
+    for (key, value) in [mat, instance]
+        .iter()
+        .filter_map(|v| v["combos"].as_object())
+        .flatten()
+    {
+        let value = ctx.props.float(Some(value), 0.) as i64;
+        combos.insert(key.to_uppercase(), value);
+    }
+
+    // shortcut: lit materials need the scene's lights, which aren't read yet; they draw unlit.
+    if let Some(lighting) = combos.get_mut("LIGHTING") {
+        *lighting = 0;
+    }
+
+    let mut constants = Vec::new();
+    for u in &uniforms {
+        let (Some(n), Some(key)) = (shader::float_count(&u.ty), u.meta["material"].as_str()) else {
+            continue;
+        };
+        let keys = [Some(key), u.meta["label"].as_str()];
+        fn set<'v>(v: &'v Value, keys: &[Option<&str>]) -> Option<&'v Value> {
+            keys.iter()
+                .flatten()
+                .find_map(|k| v["constantshadervalues"].get(*k))
+        }
+        let default = ctx.props.floats(u.meta.get("default"), &vec![0.; n]);
+        // `usershadervalues` binds material keys to the project's user properties.
+        let user = mat["usershadervalues"]
+            .as_object()
+            .and_then(|u| u.iter().find(|(_, k)| *k == key))
+            .and_then(|(prop, _)| ctx.props.0[prop].get("value"));
+        let value = set(instance, &keys)
+            .or(user)
+            .or_else(|| set(mat, &keys))
+            .or_else(|| fallback.get(key));
+        let mut v = ctx.props.floats(value, &default);
+        v.truncate(n);
+        constants.push((u.name.clone(), v));
+    }
+
+    let (vertex, fragment) = source.finish(&combos);
+    Ok(Pass {
+        vertex,
+        fragment,
+        constants,
+        textures,
+        target: None,
+    })
+}
+
+impl Ctx<'_> {
+    /// A texture name from a material: a render target, or an image it loads once.
+    fn input(&mut self, name: &str, scope: &Scope) -> io::Result<Input> {
+        if name.starts_with("_rt_") || scope.buffers.iter().any(|(b, _)| b == name) {
+            return Ok(Input::Buffer(name.to_owned()));
+        }
+        if self.decode && !self.images.contains_key(name) {
+            let data = self
+                .files
+                .read_in(&format!("materials/{name}.tex"), scope.dir)
+                .ok_or_else(|| invalid(&format!("texture {name} is missing")))?;
+            self.images.insert(name.to_owned(), tex::decode(&data)?);
+        }
+        Ok(Input::Image(name.to_owned()))
+    }
 }
 
 /// The object's transform to scene space, or `None` if it or a parent is hidden.
@@ -287,6 +543,7 @@ impl Affine {
 }
 
 /// The project's user properties, which scene values can bind to.
+#[derive(Clone, Copy)]
 struct Props<'a>(&'a Value);
 
 impl Props<'_> {
@@ -320,6 +577,7 @@ impl Props<'_> {
                 .filter_map(|n| n.parse().ok())
                 .collect(),
             Some(Value::Number(n)) => n.as_f64().map(|n| n as f32).into_iter().collect(),
+            Some(Value::Bool(b)) => vec![*b as u8 as f32],
             _ => Vec::new(),
         };
         let mut out = default.to_vec();
@@ -392,6 +650,16 @@ impl Files {
 
     fn json(&self, name: &str) -> Option<Value> {
         serde_json::from_slice(&self.read(name)?).ok()
+    }
+
+    /// `name`, or else `name` inside `dir`: effects keep their files in their own folder.
+    fn read_in(&self, name: &str, dir: &str) -> Option<Vec<u8>> {
+        self.read(name)
+            .or_else(|| (!dir.is_empty()).then(|| self.read(&format!("{dir}/{name}")))?)
+    }
+
+    fn json_in(&self, name: &str, dir: &str) -> Option<Value> {
+        serde_json::from_slice(&self.read_in(name, dir)?).ok()
     }
 }
 

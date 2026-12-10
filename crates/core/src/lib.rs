@@ -3,6 +3,7 @@ pub mod paths;
 pub mod pkg;
 pub mod project;
 pub mod scene;
+pub mod shader;
 pub mod state;
 pub mod steam;
 pub mod tex;

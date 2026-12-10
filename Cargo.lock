@@ -2230,6 +2230,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "glow"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "263218b0ba2b0715c3370fb04674f5f8aa331594b521c94ff0a8e4a8472d1386"
+dependencies = [
+ "js-sys",
+ "slotmap",
+ "wasm-bindgen",
+ "web-sys",
+]
+
+[[package]]
 name = "glutin_wgl_sys"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4054,6 +4066,8 @@ dependencies = [
 name = "kinoko-core"
 version = "0.1.0"
 dependencies = [
+ "image",
+ "lz4_flex",
  "serde",
  "serde_json",
  "toml 1.2.3+spec-1.1.0",
@@ -4063,6 +4077,7 @@ dependencies = [
 name = "kinoko-daemon"
 version = "0.1.0"
 dependencies = [
+ "glow 0.18.0",
  "inotify",
  "khronos-egl",
  "kinoko-core",
@@ -4294,6 +4309,12 @@ dependencies = [
  "lyon_geom",
  "num-traits",
 ]
+
+[[package]]
+name = "lz4_flex"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
 
 [[package]]
 name = "mac"
@@ -8130,7 +8151,7 @@ dependencies = [
  "bytemuck",
  "cfg-if",
  "cfg_aliases",
- "glow",
+ "glow 0.17.0",
  "glutin_wgl_sys",
  "gpu-allocator",
  "hashbrown 0.17.2",

@@ -3,13 +3,14 @@
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 
-use kinoko_core::{Playback, Scaling};
+use kinoko_core::{Kind, Playback, Scaling};
 use libmpv2::Mpv;
 use libmpv2::render::{
     OpenGLInitParams, RenderContext, RenderParam, RenderParamApiType, mpv_render_update,
 };
 use smithay_client_toolkit::reexports::calloop::ping::Ping;
 
+use crate::scene::ScenePlayer;
 use crate::{Result, gl};
 
 /// What a player should currently do. Compared to skip redundant mpv calls.
@@ -137,5 +138,59 @@ impl Player {
     pub fn render(&self, width: i32, height: i32) -> Result<()> {
         self.render.render::<()>(0, width, height, true)?;
         Ok(())
+    }
+}
+
+/// What draws a surface: mpv for videos and images, our own renderer for scenes.
+pub enum Renderer {
+    Mpv(Player),
+    Scene(Box<ScenePlayer>),
+}
+
+impl Renderer {
+    /// The target's GL context must be current.
+    pub fn new(
+        kind: Kind,
+        file: &Path,
+        settings: Settings,
+        wl_display: *mut c_void,
+        wake: Ping,
+    ) -> Result<Self> {
+        Ok(match kind {
+            Kind::Scene => Self::Scene(Box::new(ScenePlayer::new(file, settings)?)),
+            _ => Self::Mpv(Player::new(file, settings, wl_display, wake)?),
+        })
+    }
+
+    pub fn file(&self) -> &Path {
+        match self {
+            Self::Mpv(p) => p.file(),
+            Self::Scene(s) => s.file(),
+        }
+    }
+
+    pub fn update(&mut self, settings: Settings) -> Result<()> {
+        match self {
+            Self::Mpv(p) => p.update(settings),
+            Self::Scene(s) => {
+                s.update(settings);
+                Ok(())
+            }
+        }
+    }
+
+    /// Scenes are still for now, so only mpv asks for new frames.
+    pub fn wants_frame(&self) -> bool {
+        matches!(self, Self::Mpv(p) if p.wants_frame())
+    }
+
+    pub fn render(&self, width: i32, height: i32) -> Result<()> {
+        match self {
+            Self::Mpv(p) => p.render(width, height),
+            Self::Scene(s) => {
+                s.render(width, height);
+                Ok(())
+            }
+        }
     }
 }

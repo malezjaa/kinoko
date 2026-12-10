@@ -50,7 +50,7 @@ pub struct Wallpaper {
     pub path: PathBuf,
     pub title: String,
     pub kind: Kind,
-    /// Media file to play (absolute).
+    /// Media or scene file to play (absolute); `None` when there is nothing playable.
     pub file: Option<PathBuf>,
     pub preview: Option<PathBuf>,
     pub tags: Vec<String>,
@@ -59,14 +59,23 @@ pub struct Wallpaper {
 
 impl Wallpaper {
     pub fn is_supported(&self) -> bool {
-        matches!(self.kind, Kind::Video | Kind::Image) && self.file.is_some()
+        matches!(self.kind, Kind::Video | Kind::Image | Kind::Scene) && self.file.is_some()
     }
 
     /// Loads a wallpaper from a project dir (with project.json) or a loose media file.
     pub fn load(path: &Path) -> Option<Self> {
         if path.is_dir() {
             let json = fs::read_to_string(path.join("project.json")).ok()?;
-            Some(Self::from_project(path, &json))
+            let mut w = Self::from_project(path, &json);
+            // A scene with nothing the renderer can draw yet (3D, custom shaders) has nothing to play.
+            if w.kind == Kind::Scene
+                && !w.file.as_deref().is_some_and(|f| {
+                    crate::scene::Scene::drawable(f, crate::steam::assets_dir().as_deref())
+                })
+            {
+                w.file = None;
+            }
+            Some(w)
         } else {
             Self::from_file(path)
         }

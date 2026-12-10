@@ -1,6 +1,7 @@
 mod app;
 mod gl;
 mod player;
+mod scene;
 mod tray;
 
 use std::ffi::OsStr;

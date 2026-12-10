@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::ffi::c_void;
 use std::path::PathBuf;
 
-use kinoko_core::{Config, Wallpaper, state};
+use kinoko_core::{Config, Kind, Wallpaper, state};
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, FrameCallbackData, Region},
     delegate_dispatch2, delegate_registry,
@@ -35,12 +35,13 @@ use smithay_client_toolkit::{
 
 use crate::Result;
 use crate::gl::{Egl, Target};
-use crate::player::{Player, Settings};
+use crate::player::{Renderer, Settings};
 
 /// What an output should be showing.
 #[derive(Clone)]
 struct Job {
     file: PathBuf,
+    kind: Kind,
     settings: Settings,
 }
 
@@ -53,7 +54,7 @@ struct Surface {
     /// Buffer size in physical pixels.
     size: (i32, i32),
     job: Job,
-    player: Option<Player>,
+    player: Option<Renderer>,
     frame_pending: bool,
     dirty: bool,
 }
@@ -70,7 +71,8 @@ impl Surface {
             Some(p) if p.file() == self.job.file => p.update(self.job.settings.clone()),
             _ => {
                 self.player = None;
-                Player::new(
+                Renderer::new(
+                    self.job.kind,
                     &self.job.file,
                     self.job.settings.clone(),
                     wl_display,
@@ -170,7 +172,7 @@ impl App {
     pub fn on_mpv_wake(&mut self) {
         let qh = self.qh.clone();
         for s in &mut self.surfaces {
-            if s.player.as_ref().is_some_and(Player::wants_frame) {
+            if s.player.as_ref().is_some_and(Renderer::wants_frame) {
                 s.draw(&qh);
             }
         }
@@ -198,13 +200,13 @@ impl App {
                     .filter(Wallpaper::is_supported)
                     .and_then(|w| {
                         let playback = self.config.playback(&w.id);
-                        w.file.map(|f| (f, playback))
+                        w.file.map(|f| (f, w.kind, playback))
                     })
                 else {
                     eprintln!("{}: missing or unsupported wallpaper", path.display());
                     continue;
                 };
-                let (file, playback) = file;
+                let (file, kind, playback) = file;
                 // Only one output plays a given file's audio.
                 let audio = !playback.muted && with_audio.insert(file.clone());
                 let settings = Settings {
@@ -212,7 +214,14 @@ impl App {
                     audio,
                     paused: self.config.paused,
                 };
-                jobs.push((output, Job { file, settings }));
+                jobs.push((
+                    output,
+                    Job {
+                        file,
+                        kind,
+                        settings,
+                    },
+                ));
             }
         }
 
@@ -232,10 +241,18 @@ impl App {
 
     fn create_surface(&self, output: WlOutput, job: Job) -> Surface {
         let wl_surface = self.compositor.create_surface(&self.qh);
+        // Plasma's desktop window shares KWin's background layer and rises over us when clicked;
+        // the bottom layer keeps us above it (and below every window), at the cost of its icons.
+        let kde =
+            std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.split(':').any(|d| d == "KDE"));
         let layer = self.layer_shell.create_layer_surface(
             &self.qh,
             wl_surface,
-            Layer::Background,
+            if kde {
+                Layer::Bottom
+            } else {
+                Layer::Background
+            },
             Some("kinoko"),
             Some(&output),
         );

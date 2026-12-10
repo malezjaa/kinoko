@@ -1,8 +1,11 @@
 pub mod config;
 pub mod paths;
+pub mod pkg;
 pub mod project;
+pub mod scene;
 pub mod state;
 pub mod steam;
+pub mod tex;
 
 pub use config::{Config, Playback, Scaling};
 pub use project::{Kind, Wallpaper};

@@ -1,0 +1,338 @@
+//! Wallpaper Engine `.tex` textures, decoded to RGBA8.
+
+use std::borrow::Cow;
+use std::io;
+
+use crate::pkg::{Reader, invalid};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Image {
+    pub width: u32,
+    pub height: u32,
+    /// Rows top to bottom.
+    pub rgba: Vec<u8>,
+}
+
+const RGBA8888: u32 = 0;
+const DXT5: u32 = 4;
+const DXT3: u32 = 6;
+const DXT1: u32 = 7;
+const RG88: u32 = 8;
+const R8: u32 = 9;
+/// The texture is a sprite sheet with a frame table after the images.
+const FLAG_GIF: u32 = 4;
+/// The image data is an MP4 video.
+const FLAG_VIDEO: u32 = 32;
+/// Bounds untrusted sizes before allocating.
+const MAX_SIDE: u32 = 8192;
+
+struct Mip<'a> {
+    width: u32,
+    height: u32,
+    lz4_size: Option<usize>,
+    bytes: &'a [u8],
+}
+
+/// Decodes the first image (or, for sprite sheets, the first frame) at full resolution.
+pub fn decode(data: &[u8]) -> io::Result<Image> {
+    let mut r = Reader::new(data);
+    if r.tag()? != "TEXV0005" || r.tag()? != "TEXI0001" {
+        return Err(invalid("not a texture"));
+    }
+    let format = r.u32()?;
+    let flags = r.u32()?;
+    let _texture_size = (r.u32()?, r.u32()?);
+    let (image_width, image_height) = (r.u32()?, r.u32()?);
+    let _unknown = r.u32()?;
+    let version = match r.tag()? {
+        "TEXB0001" => 1,
+        "TEXB0002" => 2,
+        "TEXB0003" => 3,
+        "TEXB0004" => 4,
+        _ => return Err(invalid("unknown texture container")),
+    };
+    let image_count = r.u32()?;
+    // -1 means raw pixels; anything else is an embedded PNG, JPEG, ...
+    let encoded = version >= 3 && r.u32()? != u32::MAX;
+    if flags & FLAG_VIDEO != 0 || (version == 4 && r.u32()? == 1) {
+        return Err(invalid("video textures are not supported yet"));
+    }
+
+    let mut images = Vec::new();
+    for _ in 0..image_count {
+        let mips = r.u32()?;
+        for level in 0..mips {
+            let (width, height) = (r.u32()?, r.u32()?);
+            let lz4_size = match version {
+                1 => None,
+                _ => {
+                    let (compressed, size) = (r.u32()?, r.u32()?);
+                    (compressed == 1).then_some(size as usize)
+                }
+            };
+            let len = r.u32()? as usize;
+            let bytes = r.bytes(len)?;
+            if level == 0 {
+                images.push(Mip {
+                    width,
+                    height,
+                    lz4_size,
+                    bytes,
+                });
+            }
+        }
+    }
+
+    let (index, rect) = if flags & FLAG_GIF != 0 {
+        first_frame(&mut r)?
+    } else {
+        (0, [0., 0., image_width as f32, image_height as f32])
+    };
+    let mip = images
+        .get(index)
+        .ok_or_else(|| invalid("texture has no such image"))?;
+    if mip.width > MAX_SIDE || mip.height > MAX_SIDE {
+        return Err(invalid("texture too large"));
+    }
+    let bytes = match mip.lz4_size {
+        Some(size) if size > (MAX_SIDE * MAX_SIDE * 4) as usize => {
+            return Err(invalid("texture too large"));
+        }
+        Some(size) => {
+            Cow::Owned(lz4_flex::block::decompress(mip.bytes, size).map_err(io::Error::other)?)
+        }
+        None => Cow::Borrowed(mip.bytes),
+    };
+    let full = if encoded {
+        let img = image::load_from_memory(&bytes)
+            .map_err(io::Error::other)?
+            .to_rgba8();
+        Image {
+            width: img.width(),
+            height: img.height(),
+            rgba: img.into_raw(),
+        }
+    } else {
+        to_rgba(format, mip.width, mip.height, &bytes)?
+    };
+    Ok(crop(&full, rect))
+}
+
+/// Reads the sprite-sheet frame table and returns the first frame's image and rectangle.
+fn first_frame(r: &mut Reader) -> io::Result<(usize, [f32; 4])> {
+    let tag = r.tag()?;
+    if r.u32()? == 0 {
+        return Err(invalid("sprite sheet without frames"));
+    }
+    if tag == "TEXS0003" {
+        let _gif_size = (r.u32()?, r.u32()?);
+    }
+    let index = r.u32()? as usize;
+    let _frame_time = r.f32()?;
+    let mut field = || -> io::Result<f32> {
+        match tag {
+            "TEXS0001" => Ok(r.u32()? as f32),
+            _ => r.f32(),
+        }
+    };
+    let (x, y, width, _, _, height) = (field()?, field()?, field()?, field()?, field()?, field()?);
+    Ok((index, [x, y, width.abs(), height.abs()]))
+}
+
+fn crop(img: &Image, [x, y, w, h]: [f32; 4]) -> Image {
+    let clamp = |v: f32, max: u32| (v.max(0.) as u32).min(max);
+    let (x0, y0) = (clamp(x, img.width), clamp(y, img.height));
+    let (x1, y1) = (clamp(x + w, img.width), clamp(y + h, img.height));
+    if (x0, y0, x1, y1) == (0, 0, img.width, img.height) {
+        return img.clone();
+    }
+    let row = img.width as usize * 4;
+    let mut rgba = Vec::with_capacity((x1 - x0) as usize * (y1 - y0) as usize * 4);
+    for y in y0..y1 {
+        let start = y as usize * row + x0 as usize * 4;
+        rgba.extend_from_slice(&img.rgba[start..start + (x1 - x0) as usize * 4]);
+    }
+    Image {
+        width: x1 - x0,
+        height: y1 - y0,
+        rgba,
+    }
+}
+
+fn to_rgba(format: u32, width: u32, height: u32, data: &[u8]) -> io::Result<Image> {
+    let pixels = width as usize * height as usize;
+    let blocks = width.div_ceil(4) as usize * height.div_ceil(4) as usize;
+    let needed = match format {
+        RGBA8888 => pixels * 4,
+        RG88 => pixels * 2,
+        R8 => pixels,
+        DXT1 => blocks * 8,
+        DXT3 | DXT5 => blocks * 16,
+        _ => return Err(invalid("unknown texture format")),
+    };
+    let data = data
+        .get(..needed)
+        .ok_or_else(|| invalid("texture data too short"))?;
+    // R8 and RG88 expand the way WE's shaders read them: a mask, and grey plus alpha.
+    let rgba = match format {
+        RGBA8888 => data.to_vec(),
+        RG88 => data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|[l, a]| [*l, *l, *l, *a])
+            .collect(),
+        R8 => data.iter().flat_map(|&a| [255, 255, 255, a]).collect(),
+        _ => decode_dxt(format, width, height, data),
+    };
+    Ok(Image {
+        width,
+        height,
+        rgba,
+    })
+}
+
+fn decode_dxt(format: u32, width: u32, height: u32, data: &[u8]) -> Vec<u8> {
+    let (w, h) = (width as usize, height as usize);
+    let block_size = if format == DXT1 { 8 } else { 16 };
+    let mut out = vec![0; w * h * 4];
+    for (i, block) in data.chunks_exact(block_size).enumerate() {
+        let (bx, by) = (i % w.div_ceil(4) * 4, i / w.div_ceil(4) * 4);
+        let (alpha, color) = block.split_at(block_size - 8);
+        let mut texels = color_block(color, format == DXT1);
+        match format {
+            DXT3 => {
+                for (p, t) in texels.iter_mut().enumerate() {
+                    let nibble = (alpha[p / 2] >> (p % 2 * 4)) & 0xf;
+                    t[3] = nibble * 17;
+                }
+            }
+            DXT5 => {
+                let a = alpha_palette(alpha[0], alpha[1]);
+                let bits = alpha[2..8]
+                    .iter()
+                    .rev()
+                    .fold(0u64, |acc, &b| acc << 8 | b as u64);
+                for (p, t) in texels.iter_mut().enumerate() {
+                    t[3] = a[(bits >> (p * 3) & 7) as usize];
+                }
+            }
+            _ => {}
+        }
+        for (p, t) in texels.iter().enumerate() {
+            let (x, y) = (bx + p % 4, by + p / 4);
+            if x < w && y < h {
+                out[(y * w + x) * 4..][..4].copy_from_slice(t);
+            }
+        }
+    }
+    out
+}
+
+/// The 16 texels of a BC1 colour block. BC2/BC3 always use the four-colour mode.
+fn color_block(b: &[u8], dxt1: bool) -> [[u8; 4]; 16] {
+    let c = [
+        u16::from_le_bytes([b[0], b[1]]),
+        u16::from_le_bytes([b[2], b[3]]),
+    ];
+    let rgb = |c: u16| {
+        let (r, g, b) = ((c >> 11) & 31, (c >> 5) & 63, c & 31);
+        [
+            (r << 3 | r >> 2) as u32,
+            (g << 2 | g >> 4) as u32,
+            (b << 3 | b >> 2) as u32,
+        ]
+    };
+    let (p0, p1) = (rgb(c[0]), rgb(c[1]));
+    let mix = |a: u32, b: u32, d: u32| -> [u8; 4] {
+        let f = |i: usize| ((p0[i] * a + p1[i] * b) / d) as u8;
+        [f(0), f(1), f(2), 255]
+    };
+    let palette = if !dxt1 || c[0] > c[1] {
+        [mix(1, 0, 1), mix(0, 1, 1), mix(2, 1, 3), mix(1, 2, 3)]
+    } else {
+        [mix(1, 0, 1), mix(0, 1, 1), mix(1, 1, 2), [0, 0, 0, 0]]
+    };
+    let bits = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+    std::array::from_fn(|p| palette[(bits >> (p * 2) & 3) as usize])
+}
+
+fn alpha_palette(a0: u8, a1: u8) -> [u8; 8] {
+    let (a, b) = (a0 as u32, a1 as u32);
+    let lerp = |i: u32, n: u32| ((a * (n - i) + b * i) / n) as u8;
+    if a0 > a1 {
+        std::array::from_fn(|i| match i {
+            0 => a0,
+            1 => a1,
+            _ => lerp(i as u32 - 1, 7),
+        })
+    } else {
+        std::array::from_fn(|i| match i {
+            0 => a0,
+            1 => a1,
+            6 => 0,
+            7 => 255,
+            _ => lerp(i as u32 - 1, 5),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A one-image, one-mip texture in the given container version.
+    fn tex(format: u32, w: u32, h: u32, pixels: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"TEXV0005\0TEXI0001\0");
+        for v in [format, 0, w, h, w, h, 0] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(b"TEXB0003\0");
+        for v in [1, u32::MAX, 1, w, h, 0, 0, pixels.len() as u32] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(pixels);
+        out
+    }
+
+    #[test]
+    fn raw_formats() {
+        let img = decode(&tex(R8, 2, 1, &[0, 200])).unwrap();
+        assert_eq!(img.rgba, [255, 255, 255, 0, 255, 255, 255, 200]);
+        let img = decode(&tex(RG88, 1, 1, &[10, 20])).unwrap();
+        assert_eq!(img.rgba, [10, 10, 10, 20]);
+        assert!(decode(&tex(RGBA8888, 2, 2, &[0; 8])).is_err());
+    }
+
+    #[test]
+    fn dxt_blocks() {
+        // Red and blue endpoints; texel 0 = red, 1 = blue, 2 = 2/3 red, 3 = transparent (c0 <= c1).
+        let red = 0xf800u16.to_le_bytes();
+        let blue = 0x001fu16.to_le_bytes();
+        let block = [red[0], red[1], blue[0], blue[1], 0b11_10_01_00, 0, 0, 0];
+        let img = decode(&tex(DXT1, 4, 4, &block)).unwrap();
+        assert_eq!(&img.rgba[..8], [255, 0, 0, 255, 0, 0, 255, 255]);
+        // c0 > c1 here, so texel 2 is the 2/3 mix rather than the 1/2 mix.
+        assert_eq!(&img.rgba[8..12], [170, 0, 85, 255]);
+        let swapped = [blue[0], blue[1], red[0], red[1], 0b11_00_00_00, 0, 0, 0];
+        let img = decode(&tex(DXT1, 4, 4, &swapped)).unwrap();
+        assert_eq!(&img.rgba[12..16], [0, 0, 0, 0]);
+
+        // DXT5: alpha endpoints 255 and 0, texel 0 index 1 (= 0), others 0 (= 255).
+        let mut block = vec![255, 0, 1, 0, 0, 0, 0, 0];
+        block.extend_from_slice(&[red[0], red[1], blue[0], blue[1], 0, 0, 0, 0]);
+        let img = decode(&tex(DXT5, 4, 4, &block)).unwrap();
+        assert_eq!((img.rgba[3], img.rgba[7]), (0, 255));
+    }
+
+    #[test]
+    fn crops_to_rect() {
+        let img = Image {
+            width: 2,
+            height: 2,
+            rgba: (0..16).collect(),
+        };
+        assert_eq!(crop(&img, [1., 1., 5., 5.]).rgba, [12, 13, 14, 15]);
+    }
+}

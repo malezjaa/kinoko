@@ -52,6 +52,14 @@ pub fn libraries() -> Vec<PathBuf> {
     out
 }
 
+/// Wallpaper Engine's shared assets (util materials, shaders), when it is installed.
+pub fn assets_dir() -> Option<PathBuf> {
+    libraries()
+        .into_iter()
+        .map(|l| l.join("steamapps/common/wallpaper_engine/assets"))
+        .find(|p| p.is_dir())
+}
+
 /// Directories that each hold one wallpaper project per subdirectory.
 pub fn project_roots(library: &Path) -> Vec<PathBuf> {
     let apps = library.join("steamapps");

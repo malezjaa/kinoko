@@ -40,14 +40,16 @@ enum Filter {
     Playable,
     Video,
     Image,
+    Scene,
     Unsupported,
 }
 
 impl Filter {
-    const ALL: [(Filter, &str, &str); 4] = [
+    const ALL: [(Filter, &str, &str); 5] = [
         (Filter::Playable, "playable", "Playable"),
         (Filter::Video, "video", "Video"),
         (Filter::Image, "image", "Image"),
+        (Filter::Scene, "scene", "Scene"),
         (Filter::Unsupported, "unsupported", "Not yet supported"),
     ];
 
@@ -56,6 +58,7 @@ impl Filter {
             Filter::Playable => w.is_supported(),
             Filter::Video => w.kind == Kind::Video,
             Filter::Image => w.kind == Kind::Image,
+            Filter::Scene => w.kind == Kind::Scene,
             Filter::Unsupported => !w.is_supported(),
         }
     }
@@ -696,12 +699,14 @@ impl Browser {
             .child(chips);
 
         if !w.is_supported() {
-            return panel
-                .child(header)
-                .child(div().text_sm().text_color(muted).child(format!(
-                    "{} wallpapers are not supported yet.",
-                    w.kind.label()
-                )));
+            return panel.child(header).child(
+                div().text_sm().text_color(muted).child(match w.kind {
+                    Kind::Scene => "This scene is built from 3D models or custom shaders, \
+                        which kinoko can't draw yet."
+                        .to_string(),
+                    kind => format!("{} wallpapers are not supported yet.", kind.label()),
+                }),
+            );
         }
 
         let is_video = w.kind == Kind::Video;
@@ -749,15 +754,18 @@ impl Browser {
                                 ),
                         )
                     })
-                    .child(
-                        setting_row(
-                            "Speed",
-                            Slider::new(&self.speed).aria_label("Playback speed"),
+                    // Scenes are still frames for now: nothing to speed up.
+                    .when(w.kind != Kind::Scene, |d| {
+                        d.child(
+                            setting_row(
+                                "Speed",
+                                Slider::new(&self.speed).aria_label("Playback speed"),
+                            )
+                            .child(readout(format!("{speed:.2}x"), muted))
+                            // Room for the mute button above, so the sliders end together.
+                            .when(is_video, |d| d.child(div().flex_none().w(px(28.)))),
                         )
-                        .child(readout(format!("{speed:.2}x"), muted))
-                        // Room for the mute button above, so the sliders end together.
-                        .when(is_video, |d| d.child(div().flex_none().w(px(28.)))),
-                    )
+                    })
                     .child(setting_row(
                         "Scaling",
                         Select::new(&self.scaling).aria_label("Scaling"),
@@ -977,6 +985,7 @@ fn kind_icon(kind: Kind) -> Option<LucideIcon> {
     match kind {
         Kind::Video => Some(LucideIcon::Film),
         Kind::Image => Some(LucideIcon::Image),
+        Kind::Scene => Some(LucideIcon::Layers),
         _ => None,
     }
 }

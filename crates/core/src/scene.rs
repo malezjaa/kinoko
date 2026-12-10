@@ -9,7 +9,7 @@ use std::path::{Component, Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
-use crate::particle::{self, Overrides};
+use crate::particle::{self, Overrides, Renderer};
 use crate::pkg::{Package, invalid};
 use crate::shader;
 use crate::tex::{self, Image};
@@ -253,6 +253,8 @@ struct Scope<'a> {
     effect: bool,
     /// Particle materials read sprite sheets whole, and get the engine's particle combos.
     particles: bool,
+    /// Particles stretch along their velocity (`TRAILRENDERER`).
+    trail: bool,
 }
 
 /// Builds one image object's layer; `None` for hidden layers and ones that only matter with effects.
@@ -404,6 +406,7 @@ fn particles(
     let mat_pass = &material["passes"][0];
     let scope = Scope {
         particles: true,
+        trail: definition.renderer != Renderer::Sprite,
         ..Scope::default()
     };
     let mut material = pass(mat_pass, &Value::Null, &Value::Null, &scope, ctx)?;
@@ -414,6 +417,18 @@ fn particles(
         let (tw, th) = (tex.width as f32, tex.height as f32);
         let layout = vec![w / tw, h / th, sheet.count as f32, h / w];
         material.constants.push(("g_RenderVar1".to_owned(), layout));
+    }
+    // Trail length: per unit of speed, then most and least, in particle sizes.
+    let trail = match definition.renderer {
+        Renderer::Sprite => None,
+        Renderer::SpriteTrail { length, max } => Some([length, max]),
+        Renderer::RopeTrail { length } => Some([length, f32::MAX]),
+    };
+    if let Some([length, max]) = trail {
+        let lengths = vec![length, max, 0., 0.];
+        material
+            .constants
+            .push(("g_RenderVar0".to_owned(), lengths));
     }
     if material
         .textures
@@ -499,6 +514,7 @@ fn effect(file: &str, instance: &Value, ctx: &mut Ctx) -> io::Result<Effect> {
             buffers: &buffers,
             effect: true,
             particles: false,
+            trail: false,
         };
         let mut pass = pass(
             &material["passes"][0],
@@ -601,6 +617,7 @@ fn pass(
     // Particles always pass the full vertex format; frames come from sheets on unit 0.
     if scope.particles {
         combos.insert("THICKFORMAT".to_owned(), 1);
+        combos.insert("TRAILRENDERER".to_owned(), scope.trail as i64);
         let unit0 = textures.iter().find(|(unit, _)| *unit == 0);
         if let Some((_, Input::Image(n))) = unit0
             && ctx.images.get(n).is_some_and(|i| i.sheet.is_some())

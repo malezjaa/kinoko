@@ -3,7 +3,7 @@
 //! vertex shader.
 
 use glow::HasContext;
-use kinoko_core::particle::Simulation;
+use kinoko_core::particle::{Renderer, Simulation};
 use kinoko_core::scene::{Blend, Particles, REFRACT_UNIT};
 
 use super::{Frame, Step, blend_func, bytes, layout};
@@ -27,6 +27,8 @@ pub(super) struct System {
     step: Step,
     blend: Blend,
     refract: bool,
+    /// Moves each quad by this many seconds of its velocity: rope trails hang behind.
+    lag: f32,
     /// System space to scene space.
     model: [f32; 16],
     vertices: glow::Buffer,
@@ -44,6 +46,10 @@ impl System {
         step: Step,
         seed: u64,
     ) -> Result<Self> {
+        let lag = match system.definition.renderer {
+            Renderer::RopeTrail { length } => -length / 2.,
+            _ => 0.,
+        };
         let sim = Simulation::new(system.definition, system.overrides, system.max, seed);
         let quads = sim.capacity() as u32;
         let indices: Vec<u8> = (0..quads)
@@ -61,6 +67,7 @@ impl System {
                 step,
                 blend: system.blend,
                 refract: system.refract,
+                lag,
                 #[rustfmt::skip]
                 model: [
                     a, b, 0., 0.,
@@ -91,7 +98,7 @@ impl System {
         }
         self.scratch.clear();
         for p in particles {
-            let [x, y, z] = p.position;
+            let [x, y, z] = std::array::from_fn(|i| p.position[i] + p.velocity[i] * self.lag);
             let [r, g, b] = p.color;
             let [rx, ry, rz] = p.rotation;
             let [vx, vy, vz] = p.velocity;

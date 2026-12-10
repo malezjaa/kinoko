@@ -469,6 +469,7 @@ impl ScenePlayer {
                 "g_EffectTextureProjectionMatrix",
                 "g_EffectTextureProjectionMatrixInverse",
                 "g_ModelMatrix",
+                "g_ModelMatrixInverse",
                 "g_LayerModelMatrix",
             ]
             .into_iter()
@@ -493,6 +494,8 @@ impl ScenePlayer {
             ] {
                 gl.uniform_3_f32_slice(loc(name).as_ref(), &v);
             }
+            // Far in front, so trails turn their faces to the screen.
+            gl.uniform_3_f32(loc("g_EyePosition").as_ref(), 0., 0., 1e5);
         }
         cache.insert(key, self.programs.len() - 1);
         Ok(self.programs.len() - 1)

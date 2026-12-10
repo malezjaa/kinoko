@@ -44,8 +44,25 @@ pub struct Definition {
     pub operators: Vec<Operator>,
     pub points: [ControlPoint; POINTS],
     pub animation: Animation,
+    pub renderer: Renderer,
     /// Parts of the file the simulation doesn't run yet.
     pub unsupported: Vec<String>,
+}
+
+/// How particles become quads.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Renderer {
+    Sprite,
+    /// Stretched along their velocity: `length` seconds of motion long, at most `max` times
+    /// their size.
+    SpriteTrail {
+        length: f32,
+        max: f32,
+    },
+    /// A streak behind them over the last `length` seconds of motion.
+    RopeTrail {
+        length: f32,
+    },
 }
 
 /// How particles go through their sprite sheet, when they have one.
@@ -107,8 +124,12 @@ impl Definition {
             Operator::parse,
             &mut unsupported,
         );
-        let sprite = |r: &Value| (r["name"] == "sprite").then_some(());
-        parse_all(list("renderer"), "renderer", sprite, &mut unsupported);
+        let renderers = parse_all(
+            list("renderer"),
+            "renderer",
+            Renderer::parse,
+            &mut unsupported,
+        );
 
         let mut points = [ControlPoint::default(); POINTS];
         for p in list("controlpoint") {
@@ -126,12 +147,29 @@ impl Definition {
             initializers,
             operators,
             points,
+            renderer: renderers.first().copied().unwrap_or(Renderer::Sprite),
             animation: match v["animationmode"].as_str() {
                 Some("randomframe") => Animation::RandomFrame,
                 _ => Animation::Sequence(num(&v["sequencemultiplier"], 1.)),
             },
             unsupported,
         }
+    }
+}
+
+impl Renderer {
+    fn parse(v: &Value) -> Option<Self> {
+        let length = num(&v["length"], 0.05);
+        Some(match v["name"].as_str()? {
+            "sprite" => Self::Sprite,
+            "spritetrail" => Self::SpriteTrail {
+                length,
+                max: num(&v["maxlength"], 10.),
+            },
+            // shortcut: a straight streak; curving ropes need each particle's past positions.
+            "ropetrail" => Self::RopeTrail { length },
+            _ => return None,
+        })
     }
 }
 

@@ -8,8 +8,8 @@ use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::component::{window_border, window_corner_radii, window_paddings};
 use gpui_kit::{
     AnyElement, App, BoxShadow, ClickEvent, Context, Div, Entity, FontWeight, Hsla, IntoElement,
-    ObjectFit, Pixels, Render, SharedString, Subscription, Window, black, div, img,
-    linear_color_stop, linear_gradient, prelude::*, px, uniform_list,
+    ObjectFit, PathPromptOptions, Pixels, Render, SharedString, Subscription, WeakEntity, Window,
+    black, div, img, linear_color_stop, linear_gradient, prelude::*, px, uniform_list,
 };
 use kinoko_core::config::{ALL_OUTPUTS, SPEED_RANGE};
 use kinoko_core::{Config, Kind, Playback, Scaling, Wallpaper, paths, state};
@@ -84,7 +84,8 @@ pub struct Browser {
     autostart: bool,
     error: Option<SharedString>,
     search: Entity<InputState>,
-    target: Entity<SelectState>,
+    /// Output name the next "Set as wallpaper" goes to, or `*` for all of them.
+    target: SharedString,
     scaling: Entity<SelectState>,
     volume: Entity<SliderState>,
     speed: Entity<SliderState>,
@@ -106,7 +107,6 @@ impl Browser {
         });
 
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search title or tag"));
-        let target = cx.new(|cx| SelectState::new([], window, cx));
         let scaling = cx.new(|cx| {
             let items = Scaling::ALL.map(|s| SelectItem::new(scaling_value(s), s.label()));
             SelectState::new(items, window, cx)
@@ -160,10 +160,7 @@ impl Browser {
         // Daemon liveness and its output list change outside this process; poll them.
         cx.spawn_in(window, async move |this, cx| {
             loop {
-                if this
-                    .update_in(cx, |this, window, cx| this.poll(window, cx))
-                    .is_err()
-                {
+                if this.update(cx, |this, cx| this.poll(cx)).is_err() {
                     break;
                 }
                 cx.background_executor().timer(Duration::from_secs(2)).await;
@@ -182,7 +179,7 @@ impl Browser {
             autostart: engine::autostart_enabled(),
             error,
             search,
-            target,
+            target: ALL_OUTPUTS.into(),
             scaling,
             volume,
             speed,
@@ -199,32 +196,18 @@ impl Browser {
         this
     }
 
-    fn poll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn poll(&mut self, cx: &mut Context<Self>) {
         let running = state::daemon_running();
         let outputs = state::State::load().map(|s| s.outputs).unwrap_or_default();
-        if running == self.running
-            && outputs == self.outputs
-            && !self.target.read(cx).items().is_empty()
-        {
+        if running == self.running && outputs == self.outputs {
             return;
         }
         self.running = running;
         self.outputs = outputs;
-        let items = std::iter::once(SelectItem::new(ALL_OUTPUTS, "All displays")).chain(
-            self.outputs.iter().map(|o| {
-                let label = match o.description.is_empty() {
-                    true => o.name.clone(),
-                    false => format!("{} ({})", o.name, o.description),
-                };
-                SelectItem::new(o.name.clone(), label)
-            }),
-        );
-        self.target.update(cx, |s, cx| {
-            s.set_items(items, cx);
-            if s.value().is_none() {
-                s.set_value(Some(ALL_OUTPUTS.into()), window, cx);
-            }
-        });
+        // The picker hides with one display, and an unplugged one can't stay the target.
+        if self.outputs.len() < 2 || !self.outputs.iter().any(|o| *o.name == *self.target) {
+            self.target = ALL_OUTPUTS.into();
+        }
         cx.notify();
     }
 
@@ -293,12 +276,7 @@ impl Browser {
         else {
             return;
         };
-        let target = self
-            .target
-            .read(cx)
-            .value()
-            .cloned()
-            .unwrap_or(ALL_OUTPUTS.into());
+        let target = self.target.clone();
         if target == ALL_OUTPUTS {
             self.config.assignments.clear();
         }
@@ -338,43 +316,93 @@ impl Browser {
         )
     }
 
+    /// Opens the folder picker and adds what the user picks to the library.
+    fn add_folder(&mut self, cx: &mut Context<Self>) {
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: true,
+            prompt: Some("Add to library".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let result = picked.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Ok(Some(dirs))) => {
+                        for dir in dirs {
+                            if !this.config.extra_dirs.contains(&dir) {
+                                this.config.extra_dirs.push(dir);
+                            }
+                        }
+                        this.save();
+                        this.rescan(cx);
+                    }
+                    Ok(Err(e)) => {
+                        this.error = Some(format!("Could not open the folder picker: {e}").into())
+                    }
+                    // Cancelled.
+                    _ => {}
+                }
+                this.sync_menu(cx);
+            });
+        })
+        .detach();
+    }
+
     /// Rebuilds the engine menu, so its checks follow the state after every change.
     fn sync_menu(&mut self, cx: &mut Context<Self>) {
         let browser = cx.weak_entity();
-        let act = |run: fn(&mut Self, &mut Context<Self>)| {
-            let browser = browser.clone();
-            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
-                let _ = browser.update(cx, |this, cx| {
-                    run(this, cx);
-                    this.sync_menu(cx);
-                });
-            }
-        };
+        let folders = self.config.extra_dirs.iter().enumerate().map(|(i, dir)| {
+            let name = dir.file_name().unwrap_or(dir.as_os_str());
+            let dir = dir.clone();
+            MenuItem::new(("folder", i), name.to_string_lossy().into_owned())
+                .icon(LucideIcon::Folder)
+                .description(dir.display().to_string())
+                // Clicking a folder removes it; the cross says so.
+                .trailing(|_, cx| {
+                    lucide(LucideIcon::X)
+                        .size(px(14.))
+                        .text_color(UiTheme::read(cx).colors.muted_foreground)
+                        .into_any_element()
+                })
+                .on_click(act(&browser, move |this, cx| {
+                    this.config.extra_dirs.retain(|d| *d != dir);
+                    this.save();
+                    this.rescan(cx);
+                }))
+        });
+        let folders = folders
+            .chain((!self.config.extra_dirs.is_empty()).then(MenuItem::separator))
+            .chain([MenuItem::new("add-folder", "Add folder…")
+                .icon(LucideIcon::FolderPlus)
+                .on_click(act(&browser, Self::add_folder))]);
         let items = [
             MenuItem::new("enabled", "Play wallpapers")
                 .checked(self.config.enabled)
-                .on_click(act(|this, _| {
+                .on_click(act(&browser, |this, _| {
                     this.config.enabled = !this.config.enabled;
                     this.save();
                     this.ensure_daemon();
                 })),
             MenuItem::new("paused", "Pause")
                 .checked(self.config.paused)
-                .on_click(act(|this, _| {
+                .on_click(act(&browser, |this, _| {
                     this.config.paused = !this.config.paused;
                     this.save();
                 })),
             MenuItem::separator(),
             MenuItem::new("autostart", "Start on login")
                 .checked(self.autostart)
-                .on_click(act(|this, _| {
+                .on_click(act(&browser, |this, _| {
                     match engine::set_autostart(!this.autostart) {
                         Ok(()) => this.autostart = !this.autostart,
                         Err(e) => this.error = Some(format!("Autostart: {e}").into()),
                     }
                 })),
             MenuItem::separator(),
-            MenuItem::new("rescan", "Rescan library").on_click(act(|this, cx| this.rescan(cx))),
+            MenuItem::submenu("folders", "Library folders", folders),
+            MenuItem::new("rescan", "Rescan library")
+                .on_click(act(&browser, |this, cx| this.rescan(cx))),
         ];
         self.menu.update(cx, |menu, cx| menu.set_items(items, cx));
         cx.notify();
@@ -572,11 +600,7 @@ impl Browser {
             .bg(colors.muted)
             .cursor_pointer()
             .map(|d| match selected {
-                // A cream ring with a gap: drawn as two spread shadows, the later one on top.
-                true => d.shadow(vec![
-                    BoxShadow::new(px(0.), px(0.), colors.foreground.into()).spread_radius(px(4.)),
-                    BoxShadow::new(px(0.), px(0.), colors.background.into()).spread_radius(px(2.)),
-                ]),
+                true => d.shadow(ring(&colors)),
                 false => d.hover(move |s| s.border_color(colors.foreground.opacity(0.3))),
             })
             .when(!w.is_supported(), |d| d.opacity(0.45))
@@ -685,7 +709,9 @@ impl Browser {
             .child(header)
             .child(
                 section("Display", &colors)
-                    .child(Select::new(&self.target).aria_label("Display"))
+                    .when(self.outputs.len() > 1, |d| {
+                        d.child(self.render_displays(cx))
+                    })
                     .child(
                         Button::new("apply")
                             .label("Set as wallpaper")
@@ -740,6 +766,88 @@ impl Browser {
     }
 }
 
+impl Browser {
+    /// One tile per display showing what it plays now; clicking one makes it the target.
+    fn render_displays(&self, cx: &Context<Self>) -> impl IntoElement {
+        let theme = UiTheme::read(cx);
+        let (colors, radius) = (theme.colors, theme.radius.md);
+        let tiles = std::iter::once((SharedString::from(ALL_OUTPUTS), "All displays".into()))
+            .chain(
+                self.outputs
+                    .iter()
+                    .map(|o| (o.name.clone().into(), o.name.clone().into())),
+            );
+        let columns = (self.outputs.len() + 1).min(3) as f32;
+        // Panel width less its padding and border.
+        let inner = PANEL_WIDTH - GAP * 2. - 2.;
+        let width = ((inner - UNIT * (columns - 1.)) / columns).floor();
+        div()
+            .flex()
+            .flex_wrap()
+            .gap(px(UNIT))
+            .children(tiles.enumerate().map(
+                |(i, (name, label)): (_, (SharedString, SharedString))| {
+                    let selected = self.target == name;
+                    let showing = self
+                        .config
+                        .assignment(&name)
+                        .and_then(|p| self.wallpapers.iter().find(|w| w.path == p));
+                    let screen = div()
+                        .relative()
+                        .h(px(width * 9. / 16.))
+                        .rounded(radius)
+                        .border_1()
+                        .border_color(colors.foreground.opacity(0.06))
+                        .bg(colors.muted)
+                        .map(|d| match selected {
+                            true => d.shadow(ring(&colors)),
+                            false => d.group_hover("display", |s| {
+                                s.border_color(colors.foreground.opacity(0.3))
+                            }),
+                        })
+                        .child(match showing {
+                            Some(w) => preview(w, CARD_THUMB_EDGE, radius - px(1.), cx),
+                            None => div()
+                                .size_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(
+                                    lucide(LucideIcon::Monitor)
+                                        .size(px(16.))
+                                        .text_color(colors.muted_foreground),
+                                )
+                                .into_any_element(),
+                        });
+                    div()
+                        .id(("display", i))
+                        .group("display")
+                        .w(px(width))
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.target = name.clone();
+                            cx.notify();
+                        }))
+                        .child(screen)
+                        .child(
+                            div()
+                                .truncate()
+                                .text_xs()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(match selected {
+                                    true => colors.foreground,
+                                    false => colors.muted_foreground,
+                                })
+                                .child(label),
+                        )
+                },
+            ))
+    }
+}
+
 impl Render for Browser {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = UiTheme::read(cx);
@@ -764,7 +872,7 @@ impl Render for Browser {
                         .child("Nothing sprouted here"),
                 )
                 .child(div().text_sm().text_color(colors.muted_foreground).child(
-                    "No wallpapers match. Install some from the Steam Workshop, then Rescan.",
+                    "No wallpapers match. Get some from the Steam Workshop, or add a folder from the menu.",
                 ))
                 .into_any_element()
         } else {
@@ -820,6 +928,20 @@ impl Render for Browser {
                     .child(self.render_panel(cx)),
             );
         window_border().child(content)
+    }
+}
+
+/// A menu click handler that runs `run` on the browser, then rebuilds the menu.
+fn act(
+    browser: &WeakEntity<Browser>,
+    run: impl Fn(&mut Browser, &mut Context<Browser>) + 'static,
+) -> impl Fn(&ClickEvent, &mut Window, &mut App) + 'static {
+    let browser = browser.clone();
+    move |_, _, cx| {
+        let _ = browser.update(cx, |this, cx| {
+            run(this, cx);
+            this.sync_menu(cx);
+        });
     }
 }
 
@@ -889,6 +1011,14 @@ fn active_pill(colors: &UiColors) -> impl IntoElement {
                 .shadow(style::glow(colors.success, 6.)),
         )
         .child("Active")
+}
+
+/// The selection ring: a cream ring with a gap, drawn as two spread shadows, the later one on top.
+fn ring(colors: &UiColors) -> Vec<BoxShadow> {
+    vec![
+        BoxShadow::new(px(0.), px(0.), colors.foreground.into()).spread_radius(px(4.)),
+        BoxShadow::new(px(0.), px(0.), colors.background.into()).spread_radius(px(2.)),
+    ]
 }
 
 /// A small label followed by a hairline that runs to the edge.

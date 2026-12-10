@@ -21,16 +21,94 @@ use crate::player::Settings;
 const VERSION: &str = "#version 150 compatibility\n";
 
 /// Runs after WE's `main` to shape its output for the layer's blend function: 0 straight,
-/// 1 premultiplied (screen), 2 faded to white by alpha (multiply).
+/// 1 premultiplied (screen), 2 faded to white by alpha (multiply), 3 blended in here over
+/// `k_Frame`, a copy of the frame so far, with WE's `colorBlendMode` `k_Blend` (its
+/// `common_blending.h`, with the alpha as opacity). WE's `common.h` swaps `min`/`max` arguments,
+/// so both are always vec3 here.
 const BLEND_STEP: &str = "
 #undef main
 uniform int k_Mode;
+uniform int k_Blend;
+uniform sampler2D k_Frame;
+
+vec3 k_toHsl(vec3 c) {
+    float hi = max(max(c.r, c.g), c.b), lo = min(min(c.r, c.g), c.b), d = hi - lo, l = (hi + lo) / 2.0;
+    if (d == 0.0) return vec3(0.0, 0.0, l);
+    float s = l < 0.5 ? d / (hi + lo) : d / (2.0 - hi - lo);
+    float h = c.r == hi ? (c.g - c.b) / d : c.g == hi ? 2.0 + (c.b - c.r) / d : 4.0 + (c.r - c.g) / d;
+    return vec3(fract(h / 6.0), s, l);
+}
+vec3 k_toRgb(vec3 c) {
+    vec3 k = clamp(abs(mod(c.x * 6.0 + vec3(0.0, 4.0, 2.0), 6.0) - 3.0) - 1.0, 0.0, 1.0);
+    return c.z + c.y * (k - 0.5) * (1.0 - abs(2.0 * c.z - 1.0));
+}
+vec3 k_overlay(vec3 a, vec3 b) {
+    return mix(1.0 - 2.0 * (1.0 - a) * (1.0 - b), 2.0 * a * b, lessThan(a, vec3(0.5)));
+}
+vec3 k_burn(vec3 a, vec3 b) {
+    return mix(max(1.0 - (1.0 - a) / b, vec3(0.0)), vec3(0.0), equal(b, vec3(0.0)));
+}
+vec3 k_dodge(vec3 a, vec3 b) {
+    return mix(min(a / (1.0 - b), vec3(1.0)), vec3(1.0), equal(b, vec3(1.0)));
+}
+vec3 k_reflect(vec3 a, vec3 b) {
+    return mix(min(a * a / (1.0 - b), vec3(1.0)), vec3(1.0), equal(b, vec3(1.0)));
+}
+vec3 k_vivid(vec3 a, vec3 b) {
+    return mix(k_dodge(a, 2.0 * (b - 0.5)), k_burn(a, 2.0 * b), lessThan(b, vec3(0.5)));
+}
+vec3 k_blend(vec3 a, vec3 b, float o) {
+    bvec3 low = lessThan(b, vec3(0.5));
+    vec3 r = b;
+    switch (k_Blend) {
+    case 1: r = min(a, b); break;
+    case 2: r = a * b; break;
+    case 3: r = k_burn(a, b); break;
+    case 4: case 20: r = max(a + b - 1.0, vec3(0.0)); break;
+    case 5: return min(a, b);
+    case 6: r = max(a, b); break;
+    case 7: r = 1.0 - (1.0 - a) * (1.0 - b); break;
+    case 8: r = k_dodge(a, b); break;
+    case 9: r = min(a + b, vec3(1.0)); break;
+    case 10: return max(a, b);
+    case 11: r = k_overlay(a, b); break;
+    case 12: r = mix(sqrt(a) * (2.0 * b - 1.0) + 2.0 * a * (1.0 - b), 2.0 * a * b + a * a * (1.0 - 2.0 * b), low); break;
+    case 13: r = k_overlay(b, a); break;
+    case 14: r = k_vivid(a, b); break;
+    case 15: r = mix(a + 2.0 * (b - 0.5), max(a + 2.0 * b - 1.0, vec3(0.0)), low); break;
+    case 16: r = mix(max(a, 2.0 * (b - 0.5)), min(a, 2.0 * b), low); break;
+    case 17: r = step(0.5, k_vivid(a, b)); break;
+    case 18: r = abs(a - b); break;
+    case 19: r = a + b - 2.0 * a * b; break;
+    case 21: r = k_reflect(a, b); break;
+    case 22: r = k_reflect(b, a); break;
+    case 23: r = min(a, b) - max(a, b) + 1.0; break;
+    case 24: r = (a + b) / 2.0; break;
+    case 25: r = 1.0 - abs(1.0 - a - b); break;
+    case 26: r = k_toRgb(vec3(k_toHsl(b).x, k_toHsl(a).yz)); break;
+    case 27: r = k_toRgb(vec3(k_toHsl(a).x, k_toHsl(b).y, k_toHsl(a).z)); break;
+    case 28: r = k_toRgb(vec3(k_toHsl(b).xy, k_toHsl(a).z)); break;
+    case 29: r = k_toRgb(vec3(k_toHsl(a).xy, k_toHsl(b).z)); break;
+    case 30: r = max(a.r, max(a.g, a.b)) * b; break;
+    case 31: return a + b * o;
+    case 32: r = a + a * b; break;
+    }
+    return mix(a, r, o);
+}
+
 void main() {
     we_main();
     if (k_Mode == 1) gl_FragColor.rgb *= gl_FragColor.a;
     if (k_Mode == 2) gl_FragColor.rgb = mix(vec3(1.0), gl_FragColor.rgb, gl_FragColor.a);
+    if (k_Mode == 3) {
+        vec4 frame = texelFetch(k_Frame, ivec2(gl_FragCoord.xy), 0);
+        gl_FragColor = vec4(k_blend(frame.rgb, gl_FragColor.rgb, gl_FragColor.a), frame.a);
+    }
 }
 ";
+
+/// The texture unit `k_Frame` reads from, past the eight WE shaders use.
+const FRAME_UNIT: u32 = 8;
 
 /// Scene time stops advancing across gaps longer than this (pauses, a stalled compositor).
 const MAX_STEP: f32 = 0.1;
@@ -48,6 +126,7 @@ struct Program {
     identity: Vec<glow::UniformLocation>,
     resolution: Vec<Option<glow::UniformLocation>>,
     mode: Option<glow::UniformLocation>,
+    blend: Option<glow::UniformLocation>,
 }
 
 #[derive(Clone, Copy)]
@@ -82,6 +161,8 @@ pub struct ScenePlayer {
     programs: Vec<Program>,
     textures: Vec<glow::Texture>,
     layers: Vec<Run>,
+    /// The copy of the frame `Blend::Mode` layers blend over, and its size.
+    frame: Option<(glow::Texture, [i32; 2])>,
     width: f32,
     height: f32,
     clear: [f32; 3],
@@ -109,6 +190,7 @@ impl ScenePlayer {
             programs: Vec::new(),
             textures: Vec::new(),
             layers: Vec::new(),
+            frame: None,
             width: scene.width,
             height: scene.height,
             clear: scene.clear,
@@ -314,6 +396,7 @@ impl ScenePlayer {
             for unit in 0..8 {
                 gl.uniform_1_i32(loc(&format!("g_Texture{unit}")).as_ref(), unit);
             }
+            gl.uniform_1_i32(loc("k_Frame").as_ref(), FRAME_UNIT as i32);
         }
         self.programs.push(Program {
             id,
@@ -346,6 +429,7 @@ impl ScenePlayer {
                 .map(|u| loc(&format!("g_Texture{u}Resolution")))
                 .collect(),
             mode: loc("k_Mode"),
+            blend: loc("k_Blend"),
         });
         // Sprite sheets aren't animated yet: the whole texture, unrotated.
         unsafe {
@@ -383,6 +467,17 @@ impl ScenePlayer {
             0., 0., 1., 0.,
             -sw / 2. * ax, -sh / 2. * ay, 0., 1.,
         ];
+        if self
+            .layers
+            .iter()
+            .any(|l| matches!(l.blend, Blend::Mode(_)))
+            && self.frame.is_none_or(|(_, size)| size != [width, height])
+        {
+            self.frame = unsafe { frame(&self.gl, self.frame.map(|(t, _)| t), [width, height]) }
+                .inspect_err(|e| eprintln!("{}: frame copy: {e}", self.file.display()))
+                .ok()
+                .map(|t| (t, [width, height]));
+        }
         let gl = &self.gl;
         unsafe {
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
@@ -433,6 +528,27 @@ impl ScenePlayer {
                                 Blend::Add => (0, glow::SRC_ALPHA, glow::ONE),
                                 Blend::Screen => (1, glow::ONE_MINUS_DST_COLOR, glow::ONE),
                                 Blend::Multiply => (2, glow::DST_COLOR, glow::ZERO),
+                                Blend::Mode(m) => {
+                                    // Without a frame copy the layer draws as normal.
+                                    let copied = self.frame.map(|(t, _)| {
+                                        gl.active_texture(glow::TEXTURE0 + FRAME_UNIT);
+                                        gl.bind_texture(glow::TEXTURE_2D, Some(t));
+                                        gl.copy_tex_sub_image_2d(
+                                            glow::TEXTURE_2D,
+                                            0,
+                                            0,
+                                            0,
+                                            0,
+                                            0,
+                                            width,
+                                            height,
+                                        );
+                                        gl.disable(glow::BLEND);
+                                        gl.uniform_1_i32(p.blend.as_ref(), m);
+                                    });
+                                    let mode = if copied.is_some() { 3 } else { 0 };
+                                    (mode, glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA)
+                                }
                             };
                             gl.blend_func(src, dst);
                             (run.corners, screen_mvp, mode)
@@ -560,6 +676,9 @@ impl Drop for ScenePlayer {
             for p in &self.programs {
                 gl.delete_program(p.id);
             }
+            if let Some((t, _)) = self.frame {
+                gl.delete_texture(t);
+            }
             gl.delete_buffer(self.vertices);
         }
     }
@@ -636,6 +755,39 @@ unsafe fn texture(gl: &glow::Context, img: &Image) -> Result<Tex> {
             id: tex,
             size: [img.width as f32, img.height as f32],
         })
+    }
+}
+
+/// (Re)allocates `old`, or a new texture, at `size` for copies of the frame.
+unsafe fn frame(
+    gl: &glow::Context,
+    old: Option<glow::Texture>,
+    [w, h]: [i32; 2],
+) -> Result<glow::Texture> {
+    unsafe {
+        let tex = match old {
+            Some(t) => t,
+            None => gl.create_texture()?,
+        };
+        gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            glow::RGBA8 as i32,
+            w,
+            h,
+            0,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(None),
+        );
+        // No mipmaps: without this the texture is incomplete and reads as black.
+        gl.tex_parameter_i32(
+            glow::TEXTURE_2D,
+            glow::TEXTURE_MIN_FILTER,
+            glow::NEAREST as i32,
+        );
+        Ok(tex)
     }
 }
 

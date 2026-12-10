@@ -78,6 +78,8 @@ pub enum Blend {
     Add,
     Multiply,
     Screen,
+    /// One of WE's `colorBlendMode`s (1 to 32), blended in the shader over a copy of the frame.
+    Mode(i32),
 }
 
 impl Scene {
@@ -272,8 +274,8 @@ fn layer(
         (0, _) => Blend::Normal,
         (2, _) => Blend::Multiply,
         (7, _) => Blend::Screen,
-        // shortcut: the other modes need a copy of the background, which comes with the effect pipeline.
-        (mode, _) => return Err(invalid(&format!("blend mode {mode} is not supported yet"))),
+        (mode @ 1..=32, _) => Blend::Mode(mode),
+        (mode, _) => return Err(invalid(&format!("unknown blend mode {mode}"))),
     };
 
     let mut effects = Vec::new();
@@ -432,6 +434,11 @@ fn pass(
     {
         let value = ctx.props.float(Some(value), 0.) as i64;
         combos.insert(key.to_uppercase(), value);
+    }
+
+    // The renderer blends layers itself; a layer material's own blend reads a frame copy it lacks.
+    if !scope.effect {
+        combos.insert("BLENDMODE".to_owned(), 0);
     }
 
     // shortcut: lit materials need the scene's lights, which aren't read yet; they draw unlit.

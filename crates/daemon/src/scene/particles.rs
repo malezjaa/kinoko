@@ -22,8 +22,15 @@ pub(super) const ATTRIBUTES: [(&str, i32); 5] = [
 const FLOATS: usize = 17;
 const CORNERS: [[f32; 2]; 4] = [[0., 0.], [1., 0.], [0., 1.], [1., 1.]];
 
+/// A particle system and its children: one simulation tree, and one [`Node`] per system in it,
+/// in the tree's order.
 pub(super) struct System {
     sim: Simulation,
+    nodes: Vec<Node>,
+}
+
+/// What drawing one system of the tree takes.
+struct Node {
     step: Step,
     blend: Blend,
     refract: bool,
@@ -39,19 +46,82 @@ pub(super) struct System {
 }
 
 impl System {
-    /// Runs the system's prewarm and sets up its buffers. The GL context must be current.
+    /// Builds the tree and runs its prewarm. `steps` holds each system's compiled material, in
+    /// the tree's order (a system, then its children's trees); a child whose material didn't
+    /// compile is left out. The GL context must be current.
     pub(super) unsafe fn new(
         gl: &glow::Context,
-        system: Particles,
-        step: Step,
+        root: Particles,
+        steps: Vec<Option<Step>>,
         seed: u64,
     ) -> Result<Self> {
+        let mut nodes = Vec::new();
+        let mut steps = steps.into_iter();
+        let mut sim = unsafe { grow(gl, root, &mut steps, seed, &mut nodes)? }
+            .ok_or("its material didn't compile")?;
+        sim.start();
+        Ok(Self { sim, nodes })
+    }
+
+    /// True when some system in it draws over a copy of the frame.
+    pub(super) fn refracts(&self) -> bool {
+        self.nodes.iter().any(|n| n.refract)
+    }
+
+    pub(super) fn advance(&mut self, dt: f32) {
+        self.sim.advance(dt);
+    }
+
+    pub(super) unsafe fn draw(&mut self, f: &Frame) {
+        for (node, sim) in self.nodes.iter_mut().zip(self.sim.tree()) {
+            unsafe { node.draw(f, sim) };
+        }
+    }
+
+    pub(super) unsafe fn delete(&self, gl: &glow::Context) {
+        for node in &self.nodes {
+            unsafe {
+                gl.delete_buffer(node.vertices);
+                gl.delete_buffer(node.indices);
+            }
+        }
+    }
+}
+
+/// Builds `system`'s simulation and node, then its children's, taking materials from `steps`
+/// in the same order. `None` when its material is missing; its children's steps are used up
+/// either way, to keep the order.
+unsafe fn grow(
+    gl: &glow::Context,
+    system: Particles,
+    steps: &mut impl Iterator<Item = Option<Step>>,
+    seed: u64,
+    nodes: &mut Vec<Node>,
+) -> Result<Option<Simulation>> {
+    let Some(step) = steps.next().flatten() else {
+        for child in system.children {
+            unsafe { grow(gl, child.system, steps, seed, &mut Vec::new())? };
+        }
+        return Ok(None);
+    };
+    nodes.push(unsafe { Node::new(gl, &system, step)? });
+    let mut sim = Simulation::new(system.definition, system.overrides, system.max, seed);
+    for (i, child) in system.children.into_iter().enumerate() {
+        let child_seed = seed ^ (i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        if let Some(c) = unsafe { grow(gl, child.system, steps, child_seed, nodes)? } {
+            sim.adopt(c, child.link, child.probability);
+        }
+    }
+    Ok(Some(sim))
+}
+
+impl Node {
+    unsafe fn new(gl: &glow::Context, system: &Particles, step: Step) -> Result<Self> {
         let lag = match system.definition.renderer {
             Renderer::RopeTrail { length } => -length / 2.,
             _ => 0.,
         };
-        let sim = Simulation::new(system.definition, system.overrides, system.max, seed);
-        let quads = sim.capacity() as u32;
+        let quads = system.max as u32;
         let indices: Vec<u8> = (0..quads)
             .flat_map(|q| [0, 1, 2, 2, 1, 3].map(|k| q * 4 + k))
             .flat_map(u32::to_ne_bytes)
@@ -62,8 +132,7 @@ impl System {
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(index_buffer));
             gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, &indices, glow::STATIC_DRAW);
             Ok(Self {
-                scratch: Vec::with_capacity(sim.capacity() * 4 * FLOATS),
-                sim,
+                scratch: Vec::with_capacity(system.max * 4 * FLOATS),
                 step,
                 blend: system.blend,
                 refract: system.refract,
@@ -81,17 +150,8 @@ impl System {
         }
     }
 
-    /// True when it draws over a copy of the frame.
-    pub(super) fn refracts(&self) -> bool {
-        self.refract
-    }
-
-    pub(super) fn advance(&mut self, dt: f32) {
-        self.sim.advance(dt);
-    }
-
-    pub(super) unsafe fn draw(&mut self, f: &Frame) {
-        let particles = self.sim.particles();
+    unsafe fn draw(&mut self, f: &Frame, sim: &Simulation) {
+        let particles = sim.particles();
         // Without the frame behind them refracting particles would tint garbage.
         if particles.is_empty() || (self.refract && f.copy.is_none()) {
             return;
@@ -128,13 +188,6 @@ impl System {
                 glow::UNSIGNED_INT,
                 0,
             );
-        }
-    }
-
-    pub(super) unsafe fn delete(&self, gl: &glow::Context) {
-        unsafe {
-            gl.delete_buffer(self.vertices);
-            gl.delete_buffer(self.indices);
         }
     }
 }

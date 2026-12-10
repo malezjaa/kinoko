@@ -3,7 +3,7 @@
 //!
 //! A system is emitters (where particles appear), initializers (their starting values) and
 //! operators (what happens to them each frame), plus up to [`POINTS`] control points that
-//! emitters and operators can centre on.
+//! emitters and operators can centre on. Child systems hang off it, emitting from its particles.
 //!
 //! WE leaves out every field at its default, and keeps the defaults in compiled code; the ones
 //! here are read off its stock presets.
@@ -12,14 +12,15 @@ mod emitter;
 mod initializer;
 mod math;
 mod operator;
+mod simulation;
 
 use serde_json::Value;
 
 pub use emitter::{Emitter, Shape};
 pub use initializer::{Initializer, Random};
-use math::{Rng, Vec3, hashed, mul, num, scale, vec3};
-use operator::Env;
+use math::{Vec3, num, vec3};
 pub use operator::{Change, Operator, Wave};
+pub use simulation::{Particle, Simulation};
 
 /// Most particles one system keeps alive. A few ask for 100 000, far past what they show.
 pub const MAX_PER_SYSTEM: usize = 10_000;
@@ -45,8 +46,35 @@ pub struct Definition {
     pub points: [ControlPoint; POINTS],
     pub animation: Animation,
     pub renderer: Renderer,
+    pub children: Vec<ChildEntry>,
     /// Parts of the file the simulation doesn't run yet.
     pub unsupported: Vec<String>,
+}
+
+/// A child system a definition names; the scene loads its file.
+#[derive(Debug, Clone)]
+pub struct ChildEntry {
+    pub file: String,
+    pub link: Link,
+    /// Moves the child's emitters.
+    pub origin: Vec3,
+    /// Replaces the child's own `maxcount`.
+    pub max: Option<usize>,
+    /// The chance a parent particle gets this child's particles.
+    pub probability: f32,
+}
+
+/// How a child system hangs off its parent.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Link {
+    /// Runs on its own, in the parent's space.
+    Static,
+    /// Emits around each parent particle, and its particles move with it.
+    Follow,
+    /// Emits where parent particles are born.
+    Spawn,
+    /// Emits where parent particles die.
+    Death,
 }
 
 /// How particles become quads.
@@ -148,12 +176,39 @@ impl Definition {
             operators,
             points,
             renderer: renderers.first().copied().unwrap_or(Renderer::Sprite),
+            children: parse_all(
+                list("children"),
+                "child",
+                ChildEntry::parse,
+                &mut unsupported,
+            ),
             animation: match v["animationmode"].as_str() {
                 Some("randomframe") => Animation::RandomFrame,
                 _ => Animation::Sequence(num(&v["sequencemultiplier"], 1.)),
             },
             unsupported,
         }
+    }
+}
+
+impl ChildEntry {
+    fn parse(v: &Value) -> Option<Self> {
+        let link = match v["type"].as_str() {
+            None | Some("static") => Link::Static,
+            Some("eventfollow") => Link::Follow,
+            Some("eventspawn") => Link::Spawn,
+            Some("eventdeath") => Link::Death,
+            Some(_) => return None,
+        };
+        Some(Self {
+            file: v["name"].as_str()?.to_owned(),
+            link,
+            origin: vec3(&v["origin"], [0.; 3]),
+            max: v["maxcount"]
+                .as_f64()
+                .map(|m| (m.max(0.) as usize).min(MAX_PER_SYSTEM)),
+            probability: num(&v["probability"], 1.),
+        })
     }
 }
 
@@ -190,173 +245,6 @@ fn parse_all<T>(
     out
 }
 
-#[derive(Debug, Clone)]
-pub struct Particle {
-    pub position: Vec3,
-    pub velocity: Vec3,
-    /// Radians about x, y and z.
-    pub rotation: Vec3,
-    pub angular_velocity: Vec3,
-    /// Width in system units, after this frame's operators.
-    pub size: f32,
-    pub color: Vec3,
-    pub alpha: f32,
-    pub age: f32,
-    pub lifetime: f32,
-    /// Where it is in its sprite sheet, 0 to 1: frame `floor(frame × count)` shows.
-    pub frame: f32,
-    /// What operators scale each frame.
-    initial: Look,
-    /// Where operators' per-particle random values come from.
-    seed: u64,
-}
-
-#[derive(Debug, Clone, Copy)]
-struct Look {
-    size: f32,
-    color: Vec3,
-    alpha: f32,
-}
-
-impl Particle {
-    /// How far through its life it is, 0 to 1.
-    pub fn life(&self) -> f32 {
-        (self.age / self.lifetime).min(1.)
-    }
-}
-
-pub struct Simulation {
-    def: Definition,
-    overrides: Overrides,
-    max: usize,
-    /// Control points in system space; `None` follows the pointer.
-    points: [Option<Vec3>; POINTS],
-    particles: Vec<Particle>,
-    rng: Rng,
-    time: f32,
-    /// Fractions of a particle each emitter owes.
-    owed: Vec<f32>,
-}
-
-impl Simulation {
-    /// `max` is the system's share of the scene's budget, see [`budget`].
-    pub fn new(def: Definition, overrides: Overrides, max: usize, seed: u64) -> Self {
-        // shortcut: pointer-following control points stay put (and operators on them idle)
-        // until the daemon tracks the pointer.
-        let points = std::array::from_fn(|i| {
-            let p = def.points[i];
-            (!p.follows_pointer).then(|| overrides.points[i].unwrap_or(p.offset))
-        });
-        let mut sim = Self {
-            owed: vec![0.; def.emitters.len()],
-            max,
-            points,
-            particles: Vec::with_capacity(max),
-            rng: Rng(seed),
-            time: 0.,
-            def,
-            overrides,
-        };
-        let mut left = sim.def.prewarm;
-        while left > 0. {
-            sim.step(left.min(STEP));
-            left -= STEP;
-        }
-        sim
-    }
-
-    /// Most particles alive at once.
-    pub fn capacity(&self) -> usize {
-        self.max
-    }
-
-    pub fn particles(&self) -> &[Particle] {
-        &self.particles
-    }
-
-    /// Advances by `dt` seconds, in steps no longer than a 30 fps frame.
-    pub fn advance(&mut self, mut dt: f32) {
-        while dt > 0. {
-            self.step(dt.min(STEP));
-            dt -= STEP;
-        }
-    }
-
-    fn step(&mut self, dt: f32) {
-        let first = self.time == 0.;
-        self.time += dt;
-        self.particles.retain_mut(|p| {
-            p.age += dt;
-            p.age < p.lifetime
-        });
-        for i in 0..self.def.emitters.len() {
-            let e = &self.def.emitters[i];
-            let mut count = 0;
-            if first {
-                count += e.burst as usize;
-            }
-            if e.duration == 0. || self.time <= e.duration {
-                self.owed[i] += e.rate * self.overrides.rate * dt;
-                count += self.owed[i] as usize;
-                self.owed[i] = self.owed[i].fract();
-            }
-            for _ in 0..count.min(self.max - self.particles.len()) {
-                let p = self.spawn(i);
-                self.particles.push(p);
-            }
-        }
-        let env = Env {
-            dt,
-            time: self.time,
-            points: &self.points,
-        };
-        let o = self.overrides;
-        for p in &mut self.particles {
-            p.size = p.initial.size * o.size;
-            p.color = mul(p.initial.color, o.color);
-            p.alpha = p.initial.alpha * o.alpha;
-            for (index, op) in self.def.operators.iter().enumerate() {
-                op.apply(index, p, &env);
-            }
-            p.frame = match self.def.animation {
-                Animation::Sequence(times) => (p.life() * times).fract(),
-                Animation::RandomFrame => hashed(p.seed, usize::MAX, 0),
-            };
-        }
-    }
-
-    fn spawn(&mut self, emitter: usize) -> Particle {
-        let e = &self.def.emitters[emitter];
-        // An emitter on a pointer-following point emits where that point starts.
-        let centre = self.points[e.point].unwrap_or(self.def.points[e.point].offset);
-        let (position, velocity) = e.spawn(centre, &mut self.rng);
-        let mut p = Particle {
-            position,
-            velocity,
-            rotation: [0.; 3],
-            angular_velocity: [0.; 3],
-            size: 0.,
-            color: [1.; 3],
-            alpha: 1.,
-            age: 0.,
-            lifetime: 1.,
-            frame: 0.,
-            initial: Look {
-                size: 20.,
-                color: [1.; 3],
-                alpha: 1.,
-            },
-            seed: self.rng.next(),
-        };
-        for init in &self.def.initializers {
-            init.apply(&mut p, &mut self.rng, self.time);
-        }
-        p.velocity = scale(p.velocity, self.overrides.speed);
-        p.lifetime = (p.lifetime * self.overrides.lifetime).max(1e-3);
-        p
-    }
-}
-
 /// Each system's particle limit, shrunk evenly so the scene stays within [`MAX_PER_SCENE`].
 pub fn budget(wanted: &[usize]) -> Vec<usize> {
     let total: usize = wanted.iter().sum();
@@ -378,7 +266,9 @@ mod tests {
     fn sim(v: Value) -> Simulation {
         let def = Definition::parse(&v);
         let max = def.max;
-        Simulation::new(def, Overrides::default(), max, 1)
+        let mut s = Simulation::new(def, Overrides::default(), max, 1);
+        s.start();
+        s
     }
 
     /// One particle at the origin, living `life` seconds, with these operators.
@@ -525,12 +415,69 @@ mod tests {
         }));
         def.max = 50;
         let mut s = Simulation::new(def, Overrides::default(), 50, 3);
+        s.start();
         s.advance(0.1);
         let before: Vec<f32> = s.particles().iter().map(|p| p.frame).collect();
         s.advance(1.);
         let after: Vec<f32> = s.particles().iter().map(|p| p.frame).collect();
         assert_eq!(before, after, "random frames hold still");
         assert!(after.iter().any(|f| *f < 0.3) && after.iter().any(|f| *f > 0.7));
+    }
+
+    /// A parent emitting one long-lived particle a second, moving right at 100 a second, with
+    /// a child linked by `link` that emits one particle per event.
+    fn family(link: &str) -> Simulation {
+        let parent = Definition::parse(&json!({
+            "maxcount": 10,
+            "emitter": [{"name": "sphererandom", "rate": 1, "distancemax": 0}],
+            "initializer": [
+                {"name": "lifetimerandom", "min": 1.5, "max": 1.5},
+                {"name": "velocityrandom", "min": "100 0 0", "max": "100 0 0"},
+            ],
+            "operator": [{"name": "movement"}],
+        }));
+        let child = Definition::parse(&json!({
+            "maxcount": 50,
+            "emitter": [{"name": "sphererandom", "instantaneous": 1, "rate": 0, "distancemax": 0}],
+            "initializer": [{"name": "lifetimerandom", "min": 10, "max": 10}],
+        }));
+        let entry = ChildEntry::parse(&json!({"name": "c", "type": link})).unwrap();
+        let mut s = Simulation::new(parent, Overrides::default(), 10, 1);
+        s.adopt(
+            Simulation::new(child, Overrides::default(), 50, 2),
+            entry.link,
+            1.,
+        );
+        s.start();
+        s
+    }
+
+    #[test]
+    fn children_follow_spawn_and_die() {
+        let child = |s: &Simulation| s.tree().nth(1).unwrap().particles().to_vec();
+        // One child per parent birth, glued to its parent.
+        let mut s = family("eventfollow");
+        s.advance(1.);
+        let (parent, kids) = (s.particles()[0].clone(), child(&s));
+        assert_eq!(kids.len(), 1);
+        assert!(
+            (kids[0].position[0] - parent.position[0]).abs() < 1e-3,
+            "{kids:?}"
+        );
+        // Born where the parent was born, and left there.
+        let mut s = family("eventspawn");
+        s.advance(1.);
+        assert_eq!(child(&s).len(), 1);
+        assert!(child(&s)[0].position[0].abs() < 1e-3);
+        // Nothing until the first parent (born 1 s in) dies 1.5 s later, far to the right.
+        let mut s = family("eventdeath");
+        s.advance(2.);
+        assert!(child(&s).is_empty());
+        s.advance(1.);
+        let kids = child(&s);
+        assert_eq!(kids.len(), 1);
+        assert!(kids[0].position[0] > 100., "{kids:?}");
+        assert_eq!(s.tree().count(), 2);
     }
 
     #[test]

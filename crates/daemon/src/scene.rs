@@ -353,7 +353,8 @@ impl ScenePlayer {
         Some(run)
     }
 
-    /// Compiles a particle system's material and sets up its buffers; `None` when that fails.
+    /// Compiles a particle system's materials, children's included, and sets up its buffers;
+    /// `None` when its own material fails.
     fn particles(
         &mut self,
         system: Particles,
@@ -361,17 +362,25 @@ impl ScenePlayer {
         uploaded: &mut HashMap<String, Tex>,
         cache: &mut HashMap<(String, String), usize>,
     ) -> Option<particles::System> {
-        let name = system.name.clone();
-        let file = self.file.display().to_string();
+        let (file, name) = (self.file.display().to_string(), system.name.clone());
         let report = |e: &dyn std::fmt::Display| eprintln!("{file}: {name}: particles: {e}");
-        let program = self
-            .program(&system.material, cache)
-            .inspect_err(|e| report(e))
-            .ok()?;
-        let step = self.step(program, &system.material, &[], images, uploaded, &[]);
+        // Each system's material, a system before its children, as `System::new` takes them.
+        let mut steps = Vec::new();
+        let mut pending = vec![&system];
+        while let Some(s) = pending.pop() {
+            let step = match self.program(&s.material, cache) {
+                Ok(program) => Some(self.step(program, &s.material, &[], images, uploaded, &[])),
+                Err(e) => {
+                    report(&e);
+                    None
+                }
+            };
+            steps.push(step);
+            pending.extend(s.children.iter().rev().map(|c| &c.system));
+        }
         // Seeded by position in the scene: the same scene looks the same each time it loads.
         let seed = self.items.len() as u64;
-        unsafe { particles::System::new(&self.gl, system, step, seed) }
+        unsafe { particles::System::new(&self.gl, system, steps, seed) }
             .inspect_err(|e| report(e))
             .ok()
     }

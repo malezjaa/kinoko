@@ -61,6 +61,15 @@ pub struct Particles {
     /// It tints the frame behind it, bent by its normal map: the material reads a copy of the
     /// frame (`_rt_FullFrameBuffer`) on [`REFRACT_UNIT`].
     pub refract: bool,
+    /// Systems that run off this one, drawn after it.
+    pub children: Vec<Child>,
+}
+
+pub struct Child {
+    pub link: particle::Link,
+    /// The chance a particle of the parent gets this child's particles.
+    pub probability: f32,
+    pub system: Particles,
 }
 
 /// The texture unit refracting particles read the frame from.
@@ -216,19 +225,23 @@ impl Scene {
 }
 
 impl Scene {
-    /// Fits the systems' particle limits into the scene's budget.
+    /// Fits the systems' particle limits, children's included, into the scene's budget.
     fn share_particles(&mut self) {
-        let mut systems: Vec<&mut Particles> = self
-            .objects
-            .iter_mut()
-            .filter_map(|o| match o {
-                Object::Particles(p) => Some(p),
-                Object::Layer(_) => None,
-            })
-            .collect();
-        let wanted: Vec<usize> = systems.iter().map(|p| p.max).collect();
-        for (p, max) in systems.iter_mut().zip(particle::budget(&wanted)) {
-            p.max = max;
+        fn limits<'p>(p: &'p mut Particles, out: &mut Vec<&'p mut usize>) {
+            out.push(&mut p.max);
+            for child in &mut p.children {
+                limits(&mut child.system, out);
+            }
+        }
+        let mut all = Vec::new();
+        for object in &mut self.objects {
+            if let Object::Particles(p) = object {
+                limits(p, &mut all);
+            }
+        }
+        let wanted: Vec<usize> = all.iter().map(|m| **m).collect();
+        for (max, share) in all.into_iter().zip(particle::budget(&wanted)) {
+            *max = share;
         }
     }
 }
@@ -370,7 +383,7 @@ fn layer(
     }))
 }
 
-/// Builds one particle object's system; `None` when it or a parent is hidden.
+/// Builds one particle object's system and its children; `None` when it or a parent is hidden.
 fn particles(
     o: &Map<String, Value>,
     name: &str,
@@ -383,65 +396,6 @@ fn particles(
     let Some(world) = world(o, by_id, &props, 0) else {
         return Ok(None);
     };
-    let def = ctx
-        .files
-        .json(file)
-        .ok_or_else(|| invalid("particle system is missing"))?;
-    let definition = particle::Definition::parse(&def);
-    if definition.emitters.is_empty() {
-        return Err(invalid(
-            "particle system has no emitter this renderer knows",
-        ));
-    }
-    skipped.extend(
-        definition
-            .unsupported
-            .iter()
-            .map(|u| format!("{name}: {u}")),
-    );
-    let material = def["material"]
-        .as_str()
-        .and_then(|m| ctx.files.json(m))
-        .ok_or_else(|| invalid("material is missing"))?;
-    let mat_pass = &material["passes"][0];
-    let scope = Scope {
-        particles: true,
-        trail: definition.renderer != Renderer::Sprite,
-        ..Scope::default()
-    };
-    let mut material = pass(mat_pass, &Value::Null, &Value::Null, &scope, ctx)?;
-    // The sprite sheet's layout, for the shader's frame picking: one frame's size in uv, how
-    // many there are, and a frame's height over its width.
-    if let Some((tex, sheet)) = sheet(&material, ctx) {
-        let [w, h] = sheet.size;
-        let (tw, th) = (tex.width as f32, tex.height as f32);
-        let layout = vec![w / tw, h / th, sheet.count as f32, h / w];
-        material.constants.push(("g_RenderVar1".to_owned(), layout));
-    }
-    // Trail length: per unit of speed, then most and least, in particle sizes.
-    let trail = match definition.renderer {
-        Renderer::Sprite => None,
-        Renderer::SpriteTrail { length, max } => Some([length, max]),
-        Renderer::RopeTrail { length } => Some([length, f32::MAX]),
-    };
-    if let Some([length, max]) = trail {
-        let lengths = vec![length, max, 0., 0.];
-        material
-            .constants
-            .push(("g_RenderVar0".to_owned(), lengths));
-    }
-    if material
-        .textures
-        .iter()
-        .any(|(_, t)| matches!(t, Input::Buffer(_)))
-    {
-        return Err(invalid("particle material reads a render target"));
-    }
-    let blend = match &mat_pass["blending"] {
-        b if b == "additive" => Blend::Add,
-        _ => Blend::Normal,
-    };
-
     let over = o.get("instanceoverride").unwrap_or(&Value::Null);
     let factor = |key| props.float(over.get(key), 1.);
     let color = match (over.get("colorn"), over.get("color")) {
@@ -461,19 +415,134 @@ fn particles(
             Some(vec3(&props.floats(Some(point), &[0.; 3])))
         }),
     };
-    let max =
-        ((definition.max as f32 * factor("count").max(0.)) as usize).min(particle::MAX_PER_SYSTEM);
-    let refract = props.float(mat_pass["combos"].get("REFRACT"), 0.) != 0.;
-    Ok(Some(Particles {
-        refract,
-        name: name.to_owned(),
+    let system = System {
+        name,
+        file,
         transform: world.0,
-        blend,
-        material,
-        definition,
         overrides,
-        max,
-    }))
+        count: factor("count").max(0.),
+        max: None,
+        origin: [0.; 3],
+    };
+    system.load(ctx, skipped, 0).map(Some)
+}
+
+/// A particle system file to load, and what the scene or its parent changes about it.
+struct System<'a> {
+    name: &'a str,
+    file: &'a str,
+    transform: [f32; 6],
+    overrides: Overrides,
+    /// Multiplies its particle limit.
+    count: f32,
+    /// Replaces its particle limit.
+    max: Option<usize>,
+    /// Moves its emitters.
+    origin: [f32; 3],
+}
+
+impl System<'_> {
+    /// Loads the definition, its material and its children. Children that fail are left out.
+    fn load(&self, ctx: &mut Ctx, skipped: &mut Vec<String>, depth: u32) -> io::Result<Particles> {
+        let name = self.name;
+        let def = ctx
+            .files
+            .json(self.file)
+            .ok_or_else(|| invalid("particle system is missing"))?;
+        let mut definition = particle::Definition::parse(&def);
+        if definition.emitters.is_empty() {
+            return Err(invalid(
+                "particle system has no emitter this renderer knows",
+            ));
+        }
+        for e in &mut definition.emitters {
+            e.origin = std::array::from_fn(|i| e.origin[i] + self.origin[i]);
+        }
+        skipped.extend(
+            definition
+                .unsupported
+                .iter()
+                .map(|u| format!("{name}: {u}")),
+        );
+        let material = def["material"]
+            .as_str()
+            .and_then(|m| ctx.files.json(m))
+            .ok_or_else(|| invalid("material is missing"))?;
+        let mat_pass = &material["passes"][0];
+        let scope = Scope {
+            particles: true,
+            trail: definition.renderer != Renderer::Sprite,
+            ..Scope::default()
+        };
+        let mut material = pass(mat_pass, &Value::Null, &Value::Null, &scope, ctx)?;
+        if material
+            .textures
+            .iter()
+            .any(|(_, t)| matches!(t, Input::Buffer(_)))
+        {
+            return Err(invalid("particle material reads a render target"));
+        }
+        // The sprite sheet's layout, for the shader's frame picking: one frame's size in uv,
+        // how many there are, and a frame's height over its width.
+        if let Some((tex, sheet)) = sheet(&material, ctx) {
+            let [w, h] = sheet.size;
+            let (tw, th) = (tex.width as f32, tex.height as f32);
+            let layout = vec![w / tw, h / th, sheet.count as f32, h / w];
+            material.constants.push(("g_RenderVar1".to_owned(), layout));
+        }
+        // Trail length: per unit of speed, then most and least, in particle sizes.
+        let trail = match definition.renderer {
+            Renderer::Sprite => None,
+            Renderer::SpriteTrail { length, max } => Some([length, max]),
+            Renderer::RopeTrail { length } => Some([length, f32::MAX]),
+        };
+        if let Some([length, max]) = trail {
+            let lengths = vec![length, max, 0., 0.];
+            material
+                .constants
+                .push(("g_RenderVar0".to_owned(), lengths));
+        }
+        let blend = match &mat_pass["blending"] {
+            b if b == "additive" => Blend::Add,
+            _ => Blend::Normal,
+        };
+        let refract = ctx.props.float(mat_pass["combos"].get("REFRACT"), 0.) != 0.;
+
+        let mut children = Vec::new();
+        // Children of children exist in WE; none in the library go deeper, and a system
+        // naming itself must not recurse forever.
+        for entry in definition.children.iter().filter(|_| depth < 2) {
+            let child = System {
+                name,
+                file: &entry.file,
+                transform: self.transform,
+                overrides: self.overrides,
+                count: self.count,
+                max: entry.max,
+                origin: entry.origin,
+            };
+            match child.load(ctx, skipped, depth + 1) {
+                Ok(system) => children.push(Child {
+                    link: entry.link,
+                    probability: entry.probability,
+                    system,
+                }),
+                Err(e) => skipped.push(format!("{name}: child {}: {e}", entry.file)),
+            }
+        }
+        let max = self.max.unwrap_or(definition.max);
+        Ok(Particles {
+            name: name.to_owned(),
+            transform: self.transform,
+            blend,
+            material,
+            max: ((max as f32 * self.count) as usize).min(particle::MAX_PER_SYSTEM),
+            definition,
+            overrides: self.overrides,
+            refract,
+            children,
+        })
+    }
 }
 
 /// Loads an effect from its `effect.json` and the scene's settings for it.

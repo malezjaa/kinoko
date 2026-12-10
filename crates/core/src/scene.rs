@@ -58,7 +58,13 @@ pub struct Particles {
     pub overrides: Overrides,
     /// Its share of the scene's particle budget.
     pub max: usize,
+    /// It tints the frame behind it, bent by its normal map: the material reads a copy of the
+    /// frame (`_rt_FullFrameBuffer`) on [`REFRACT_UNIT`].
+    pub refract: bool,
 }
+
+/// The texture unit refracting particles read the frame from.
+pub const REFRACT_UNIT: u32 = 3;
 
 pub struct Effect {
     pub name: String,
@@ -400,7 +406,7 @@ fn particles(
         .iter()
         .any(|(_, t)| matches!(t, Input::Buffer(_)))
     {
-        return Err(invalid("refracting particles are not supported yet"));
+        return Err(invalid("particle material reads a render target"));
     }
     let blend = match &mat_pass["blending"] {
         b if b == "additive" => Blend::Add,
@@ -421,10 +427,16 @@ fn particles(
         speed: factor("speed"),
         alpha: factor("alpha"),
         color,
+        points: std::array::from_fn(|i| {
+            let point = over.get(format!("controlpoint{i}"))?;
+            Some(vec3(&props.floats(Some(point), &[0.; 3])))
+        }),
     };
     let max =
         ((definition.max as f32 * factor("count").max(0.)) as usize).min(particle::MAX_PER_SYSTEM);
+    let refract = props.float(mat_pass["combos"].get("REFRACT"), 0.) != 0.;
     Ok(Some(Particles {
+        refract,
         name: name.to_owned(),
         transform: world.0,
         blend,

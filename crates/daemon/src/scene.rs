@@ -541,11 +541,11 @@ impl ScenePlayer {
             0., 0., 1., 0.,
             -sw / 2. * ax, -sh / 2. * ay, 0., 1.,
         ];
-        let blends = self.items.iter().any(|i| match i {
+        let copies = self.items.iter().any(|i| match i {
             Item::Layer(run) => matches!(run.blend, Blend::Mode(_)),
-            Item::Particles(_) => false,
+            Item::Particles(system) => system.refracts(),
         });
-        if blends && self.frame.is_none_or(|(_, size)| size != [width, height]) {
+        if copies && self.frame.is_none_or(|(_, size)| size != [width, height]) {
             self.frame = unsafe { frame(&self.gl, self.frame.map(|(t, _)| t), [width, height]) }
                 .inspect_err(|e| eprintln!("{}: frame copy: {e}", self.file.display()))
                 .ok()
@@ -603,7 +603,7 @@ struct Frame<'a> {
     size: [i32; 2],
     dt: f32,
     time: f32,
-    /// Where `Blend::Mode` layers copy the frame to.
+    /// Where `Blend::Mode` layers and refracting particles copy the frame to.
     copy: Option<glow::Texture>,
 }
 
@@ -661,6 +661,21 @@ impl Frame<'_> {
         }
     }
 
+    /// Copies what's on screen so far into the frame copy, bound on `unit`; false without one.
+    unsafe fn copy_frame(&self, unit: u32) -> bool {
+        let Some(copy) = self.copy else {
+            return false;
+        };
+        let [w, h] = self.size;
+        let gl = self.gl;
+        unsafe {
+            gl.active_texture(glow::TEXTURE0 + unit);
+            gl.bind_texture(glow::TEXTURE_2D, Some(copy));
+            gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
+        }
+        true
+    }
+
     /// Runs an image layer's steps: into its buffers, and the last onto the screen.
     unsafe fn layer(&self, run: &Run, quad: glow::Buffer) {
         let gl = self.gl;
@@ -683,11 +698,8 @@ impl Frame<'_> {
                     None => {
                         self.screen();
                         let mode = match (run.blend, self.copy) {
-                            (Blend::Mode(m), Some(copy)) => {
-                                let [w, h] = self.size;
-                                gl.active_texture(glow::TEXTURE0 + FRAME_UNIT);
-                                gl.bind_texture(glow::TEXTURE_2D, Some(copy));
-                                gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
+                            (Blend::Mode(m), Some(_)) => {
+                                self.copy_frame(FRAME_UNIT);
                                 gl.disable(glow::BLEND);
                                 gl.uniform_1_i32(p.blend.as_ref(), m);
                                 3

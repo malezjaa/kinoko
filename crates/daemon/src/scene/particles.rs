@@ -4,7 +4,7 @@
 
 use glow::HasContext;
 use kinoko_core::particle::Simulation;
-use kinoko_core::scene::{Blend, Particles};
+use kinoko_core::scene::{Blend, Particles, REFRACT_UNIT};
 
 use super::{Frame, Step, blend_func, bytes, layout};
 use crate::Result;
@@ -26,6 +26,7 @@ pub(super) struct System {
     sim: Simulation,
     step: Step,
     blend: Blend,
+    refract: bool,
     /// System space to scene space.
     model: [f32; 16],
     vertices: glow::Buffer,
@@ -59,6 +60,7 @@ impl System {
                 sim,
                 step,
                 blend: system.blend,
+                refract: system.refract,
                 #[rustfmt::skip]
                 model: [
                     a, b, 0., 0.,
@@ -72,13 +74,19 @@ impl System {
         }
     }
 
+    /// True when it draws over a copy of the frame.
+    pub(super) fn refracts(&self) -> bool {
+        self.refract
+    }
+
     pub(super) fn advance(&mut self, dt: f32) {
         self.sim.advance(dt);
     }
 
     pub(super) unsafe fn draw(&mut self, f: &Frame) {
         let particles = self.sim.particles();
-        if particles.is_empty() {
+        // Without the frame behind them refracting particles would tint garbage.
+        if particles.is_empty() || (self.refract && f.copy.is_none()) {
             return;
         }
         self.scratch.clear();
@@ -118,6 +126,9 @@ impl System {
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.indices));
             let p = f.program(&self.step);
             f.screen();
+            if self.refract {
+                f.copy_frame(REFRACT_UNIT);
+            }
             let mode = blend_func(gl, self.blend);
             f.uniforms(p, &self.step, &mul(&f.mvp, &self.model), mode);
             gl.draw_elements(

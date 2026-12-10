@@ -11,7 +11,7 @@ use crate::Result;
 
 /// The vertex attributes `genericparticle` reads, at locations 0, 1, ..., and their floats:
 /// the particle's centre; corner uv, z rotation and size; colour; x and y rotation; velocity
-/// and how far through its life it is.
+/// and its place in its sprite sheet.
 pub(super) const ATTRIBUTES: [(&str, i32); 5] = [
     ("a_Position", 3),
     ("a_TexCoordVec4", 4),
@@ -97,23 +97,7 @@ impl System {
             let [vx, vy, vz] = p.velocity;
             for [u, v] in CORNERS {
                 self.scratch.extend_from_slice(&[
-                    x,
-                    y,
-                    z,
-                    u,
-                    v,
-                    rz,
-                    p.size,
-                    r,
-                    g,
-                    b,
-                    p.alpha,
-                    rx,
-                    ry,
-                    vx,
-                    vy,
-                    vz,
-                    p.life(),
+                    x, y, z, u, v, rz, p.size, r, g, b, p.alpha, rx, ry, vx, vy, vz, p.frame,
                 ]);
             }
         }

@@ -17,7 +17,7 @@ use serde_json::Value;
 
 pub use emitter::{Emitter, Shape};
 pub use initializer::{Initializer, Random};
-use math::{Rng, Vec3, mul, num, scale, vec3};
+use math::{Rng, Vec3, hashed, mul, num, scale, vec3};
 use operator::Env;
 pub use operator::{Change, Operator, Wave};
 
@@ -43,8 +43,18 @@ pub struct Definition {
     pub initializers: Vec<Initializer>,
     pub operators: Vec<Operator>,
     pub points: [ControlPoint; POINTS],
+    pub animation: Animation,
     /// Parts of the file the simulation doesn't run yet.
     pub unsupported: Vec<String>,
+}
+
+/// How particles go through their sprite sheet, when they have one.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Animation {
+    /// Plays the frames this many times over a particle's life.
+    Sequence(f32),
+    /// Each particle keeps one random frame.
+    RandomFrame,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -116,6 +126,10 @@ impl Definition {
             initializers,
             operators,
             points,
+            animation: match v["animationmode"].as_str() {
+                Some("randomframe") => Animation::RandomFrame,
+                _ => Animation::Sequence(num(&v["sequencemultiplier"], 1.)),
+            },
             unsupported,
         }
     }
@@ -151,6 +165,8 @@ pub struct Particle {
     pub alpha: f32,
     pub age: f32,
     pub lifetime: f32,
+    /// Where it is in its sprite sheet, 0 to 1: frame `floor(frame × count)` shows.
+    pub frame: f32,
     /// What operators scale each frame.
     initial: Look,
     /// Where operators' per-particle random values come from.
@@ -264,6 +280,10 @@ impl Simulation {
             for (index, op) in self.def.operators.iter().enumerate() {
                 op.apply(index, p, &env);
             }
+            p.frame = match self.def.animation {
+                Animation::Sequence(times) => (p.life() * times).fract(),
+                Animation::RandomFrame => hashed(p.seed, usize::MAX, 0),
+            };
         }
     }
 
@@ -282,6 +302,7 @@ impl Simulation {
             alpha: 1.,
             age: 0.,
             lifetime: 1.,
+            frame: 0.,
             initial: Look {
                 size: 20.,
                 color: [1.; 3],
@@ -450,6 +471,28 @@ mod tests {
         s.advance(1.);
         let p = &s.particles()[0];
         assert!(p.velocity[0] > 40. && p.position[0] > 10., "{p:?}");
+    }
+
+    #[test]
+    fn sprite_frames() {
+        let mut s = one(2., json!([]), json!([]));
+        s.advance(1.);
+        // Half way through life, a sequence played once is half way through its frames.
+        assert!((s.particles()[0].frame - 0.5).abs() < 0.05);
+        let mut def = Definition::parse(&json!({
+            "maxcount": 50,
+            "animationmode": "randomframe",
+            "emitter": [{"name": "sphererandom", "instantaneous": 50, "rate": 0}],
+            "initializer": [{"name": "lifetimerandom", "min": 9, "max": 9}],
+        }));
+        def.max = 50;
+        let mut s = Simulation::new(def, Overrides::default(), 50, 3);
+        s.advance(0.1);
+        let before: Vec<f32> = s.particles().iter().map(|p| p.frame).collect();
+        s.advance(1.);
+        let after: Vec<f32> = s.particles().iter().map(|p| p.frame).collect();
+        assert_eq!(before, after, "random frames hold still");
+        assert!(after.iter().any(|f| *f < 0.3) && after.iter().any(|f| *f > 0.7));
     }
 
     #[test]

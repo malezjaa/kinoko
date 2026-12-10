@@ -13,9 +13,18 @@ pub struct Image {
     pub rgba: Vec<u8>,
     /// Sample with clamped rather than repeating coordinates.
     pub clamp: bool,
+    /// Frames laid out in the image, when it is a whole sprite sheet ([`decode_sheet`]).
+    pub sheet: Option<Sheet>,
     /// WE's pixel format number. Shaders branch on it (`TEX0FORMAT`): R8 (9) and RG88 (8) keep
     /// their channels in red and green, as a GPU samples them.
     pub format: u32,
+}
+
+/// A sprite sheet's frames: `count` cells of `size` pixels, left to right, then top to bottom.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sheet {
+    pub count: u32,
+    pub size: [f32; 2],
 }
 
 const RGBA8888: u32 = 0;
@@ -41,6 +50,39 @@ struct Mip<'a> {
 
 /// Decodes the first image (or, for sprite sheets, the first frame) at full resolution.
 pub fn decode(data: &[u8]) -> io::Result<Image> {
+    let (full, frames) = read(data)?;
+    Ok(match frames {
+        Some(f) => Image {
+            clamp: full.clamp,
+            ..crop(&full, f.first)
+        },
+        None => full,
+    })
+}
+
+/// Decodes a sprite sheet whole, with its frame layout; other textures as [`decode`] does.
+pub fn decode_sheet(data: &[u8]) -> io::Result<Image> {
+    let (full, frames) = read(data)?;
+    Ok(Image {
+        sheet: frames.map(|f| Sheet {
+            count: f.count,
+            size: [f.first[2], f.first[3]],
+        }),
+        ..full
+    })
+}
+
+/// A sprite sheet's frame table, as far as decoding needs it.
+struct Frames {
+    count: u32,
+    /// The image holding the first frame.
+    image: usize,
+    /// The first frame's rectangle: x, y, width, height.
+    first: [f32; 4],
+}
+
+/// The image holding the first frame (all of it), and the frame table if it is a sprite sheet.
+fn read(data: &[u8]) -> io::Result<(Image, Option<Frames>)> {
     let mut r = Reader::new(data);
     if r.tag()? != "TEXV0005" || r.tag()? != "TEXI0001" {
         return Err(invalid("not a texture"));
@@ -48,7 +90,7 @@ pub fn decode(data: &[u8]) -> io::Result<Image> {
     let format = r.u32()?;
     let flags = r.u32()?;
     let _texture_size = (r.u32()?, r.u32()?);
-    let (image_width, image_height) = (r.u32()?, r.u32()?);
+    let _image_size = (r.u32()?, r.u32()?);
     let _unknown = r.u32()?;
     let version = match r.tag()? {
         "TEXB0001" => 1,
@@ -89,13 +131,12 @@ pub fn decode(data: &[u8]) -> io::Result<Image> {
         }
     }
 
-    let (index, rect) = if flags & FLAG_GIF != 0 {
-        first_frame(&mut r)?
-    } else {
-        (0, [0., 0., image_width as f32, image_height as f32])
+    let frames = match flags & FLAG_GIF != 0 {
+        true => Some(frames(&mut r)?),
+        false => None,
     };
     let mip = images
-        .get(index)
+        .get(frames.as_ref().map_or(0, |f| f.image))
         .ok_or_else(|| invalid("texture has no such image"))?;
     if mip.width > MAX_SIDE || mip.height > MAX_SIDE {
         return Err(invalid("texture too large"));
@@ -126,21 +167,21 @@ pub fn decode(data: &[u8]) -> io::Result<Image> {
             height: img.height(),
             rgba,
             clamp: false,
+            sheet: None,
             format,
         }
     } else {
         to_rgba(format, mip.width, mip.height, &bytes)?
     };
-    Ok(Image {
-        clamp: flags & FLAG_CLAMP != 0,
-        ..crop(&full, rect)
-    })
+    let clamp = flags & FLAG_CLAMP != 0;
+    Ok((Image { clamp, ..full }, frames))
 }
 
-/// Reads the sprite-sheet frame table and returns the first frame's image and rectangle.
-fn first_frame(r: &mut Reader) -> io::Result<(usize, [f32; 4])> {
+/// Reads the sprite-sheet frame table: its length, and the first frame.
+fn frames(r: &mut Reader) -> io::Result<Frames> {
     let tag = r.tag()?;
-    if r.u32()? == 0 {
+    let count = r.u32()?;
+    if count == 0 {
         return Err(invalid("sprite sheet without frames"));
     }
     if tag == "TEXS0003" {
@@ -155,7 +196,11 @@ fn first_frame(r: &mut Reader) -> io::Result<(usize, [f32; 4])> {
         }
     };
     let (x, y, width, _, _, height) = (field()?, field()?, field()?, field()?, field()?, field()?);
-    Ok((index, [x, y, width.abs(), height.abs()]))
+    Ok(Frames {
+        count,
+        image: index,
+        first: [x, y, width.abs(), height.abs()],
+    })
 }
 
 fn crop(img: &Image, [x, y, w, h]: [f32; 4]) -> Image {
@@ -176,6 +221,7 @@ fn crop(img: &Image, [x, y, w, h]: [f32; 4]) -> Image {
         height: y1 - y0,
         rgba,
         clamp: false,
+        sheet: None,
         format: img.format,
     }
 }
@@ -211,6 +257,7 @@ fn to_rgba(format: u32, width: u32, height: u32, data: &[u8]) -> io::Result<Imag
         height,
         rgba,
         clamp: false,
+        sheet: None,
         format,
     })
 }
@@ -356,6 +403,7 @@ mod tests {
             height: 2,
             rgba: (0..16).collect(),
             clamp: false,
+            sheet: None,
             format: RGBA8888,
         };
         assert_eq!(crop(&img, [1., 1., 5., 5.]).rgba, [12, 13, 14, 15]);

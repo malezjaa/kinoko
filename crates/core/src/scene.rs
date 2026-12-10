@@ -251,6 +251,8 @@ struct Scope<'a> {
     buffers: &'a [(String, f32)],
     /// Effect passes read [`PREVIOUS`] on unit 0 unless told otherwise.
     effect: bool,
+    /// Particle materials read sprite sheets whole, and get the engine's particle combos.
+    particles: bool,
 }
 
 /// Builds one image object's layer; `None` for hidden layers and ones that only matter with effects.
@@ -400,7 +402,19 @@ fn particles(
         .and_then(|m| ctx.files.json(m))
         .ok_or_else(|| invalid("material is missing"))?;
     let mat_pass = &material["passes"][0];
-    let material = pass(mat_pass, &Value::Null, &Value::Null, &Scope::default(), ctx)?;
+    let scope = Scope {
+        particles: true,
+        ..Scope::default()
+    };
+    let mut material = pass(mat_pass, &Value::Null, &Value::Null, &scope, ctx)?;
+    // The sprite sheet's layout, for the shader's frame picking: one frame's size in uv, how
+    // many there are, and a frame's height over its width.
+    if let Some((tex, sheet)) = sheet(&material, ctx) {
+        let [w, h] = sheet.size;
+        let (tw, th) = (tex.width as f32, tex.height as f32);
+        let layout = vec![w / tw, h / th, sheet.count as f32, h / w];
+        material.constants.push(("g_RenderVar1".to_owned(), layout));
+    }
     if material
         .textures
         .iter()
@@ -484,6 +498,7 @@ fn effect(file: &str, instance: &Value, ctx: &mut Ctx) -> io::Result<Effect> {
             binds: &binds,
             buffers: &buffers,
             effect: true,
+            particles: false,
         };
         let mut pass = pass(
             &material["passes"][0],
@@ -583,6 +598,17 @@ fn pass(
         }
     }
 
+    // Particles always pass the full vertex format; frames come from sheets on unit 0.
+    if scope.particles {
+        combos.insert("THICKFORMAT".to_owned(), 1);
+        let unit0 = textures.iter().find(|(unit, _)| *unit == 0);
+        if let Some((_, Input::Image(n))) = unit0
+            && ctx.images.get(n).is_some_and(|i| i.sheet.is_some())
+        {
+            combos.insert("SPRITESHEET".to_owned(), 1);
+        }
+    }
+
     // The renderer blends layers itself; a layer material's own blend reads a frame copy it lacks.
     if !scope.effect {
         combos.insert("BLENDMODE".to_owned(), 0);
@@ -629,20 +655,39 @@ fn pass(
     })
 }
 
+/// The sprite sheet a particle material draws from on unit 0, with its texture.
+fn sheet<'c>(material: &Pass, ctx: &'c Ctx) -> Option<(&'c Image, tex::Sheet)> {
+    let (_, input) = material.textures.iter().find(|(unit, _)| *unit == 0)?;
+    let Input::Image(n) = input else {
+        return None;
+    };
+    let tex = ctx.images.get(n)?;
+    Some((tex, tex.sheet?))
+}
+
 impl Ctx<'_> {
     /// A texture name from a material: a render target, or an image it loads once.
     fn input(&mut self, name: &str, scope: &Scope) -> io::Result<Input> {
         if name.starts_with("_rt_") || scope.buffers.iter().any(|(b, _)| b == name) {
             return Ok(Input::Buffer(name.to_owned()));
         }
-        if self.decode && !self.images.contains_key(name) {
+        // Layers show a sprite sheet's first frame; particles pick frames from the whole sheet.
+        let key = match scope.particles {
+            true => format!("{name} (sheet)"),
+            false => name.to_owned(),
+        };
+        if self.decode && !self.images.contains_key(&key) {
             let data = self
                 .files
                 .read_in(&format!("materials/{name}.tex"), scope.dir)
                 .ok_or_else(|| invalid(&format!("texture {name} is missing")))?;
-            self.images.insert(name.to_owned(), tex::decode(&data)?);
+            let image = match scope.particles {
+                true => tex::decode_sheet(&data)?,
+                false => tex::decode(&data)?,
+            };
+            self.images.insert(key.clone(), image);
         }
-        Ok(Input::Image(name.to_owned()))
+        Ok(Input::Image(key))
     }
 }
 

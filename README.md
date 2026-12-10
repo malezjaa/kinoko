@@ -65,4 +65,4 @@ The app and the daemon talk through one file, `~/.config/kinoko/config.toml`. Th
 
 ## License
 
-MIT, see [LICENSE](LICENSE). The bundled fonts (Inter and Geist) use the SIL Open Font License; see `crates/gui/assets/fonts`.
+MIT, see [LICENSE](LICENSE). The bundled fonts (Nunito and Geist) use the SIL Open Font License; see `crates/gui/assets/fonts`.

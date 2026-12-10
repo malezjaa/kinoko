@@ -4,10 +4,12 @@ use std::fs;
 use std::ops::Range;
 use std::time::Duration;
 
+use gpui_icons::{LucideIcon, lucide};
 use gpui_kit::component::{window_border, window_corner_radii, window_paddings};
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Context, Entity, FontWeight, IntoElement, ObjectFit, Render,
-    SharedString, Subscription, Window, div, img, prelude::*, px, uniform_list,
+    AnyElement, App, BoxShadow, ClickEvent, Context, Div, Entity, FontWeight, Hsla, IntoElement,
+    ObjectFit, Pixels, Render, SharedString, Subscription, Window, black, div, img,
+    linear_color_stop, linear_gradient, prelude::*, px, uniform_list,
 };
 use kinoko_core::config::{ALL_OUTPUTS, SPEED_RANGE};
 use kinoko_core::{Config, Kind, Playback, Scaling, Wallpaper, paths, state};
@@ -16,20 +18,19 @@ use crate::engine;
 use crate::style::{self, UNIT};
 use crate::thumb::thumbnail;
 use crate::ui::{
-    badge::{Badge, BadgeVariant},
-    button::{Button, ButtonVariant},
+    button::{Button, ButtonSize, ButtonVariant, style_button},
     input::{Input, InputEvent, InputState},
+    menu::{Menu, MenuItem, MenuState},
     select::{Select, SelectEvent, SelectItem, SelectState},
     slider::{Slider, SliderEvent, SliderState},
-    switch::Switch,
-    tabs::{Tab, Tabs},
-    theme::UiTheme,
+    tabs::{Tab, Tabs, TabsVariant},
+    tag::{Tag, TagVariant},
+    theme::{UiColors, UiTheme},
     title_bar::TitleBar,
 };
 
 const PANEL_WIDTH: f32 = 340.;
 const CARD_MIN_WIDTH: f32 = 220.;
-const ROW_HEIGHT: f32 = 196.;
 const GAP: f32 = UNIT * 2.;
 const CARD_THUMB_EDGE: u32 = 400;
 const PANEL_THUMB_EDGE: u32 = 720;
@@ -87,6 +88,8 @@ pub struct Browser {
     scaling: Entity<SelectState>,
     volume: Entity<SliderState>,
     speed: Entity<SliderState>,
+    /// Engine and library actions, opened from the status pill.
+    menu: Entity<MenuState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -183,9 +186,11 @@ impl Browser {
             scaling,
             volume,
             speed,
+            menu: cx.new(|cx| MenuState::new([], cx).width(px(200.))),
             _subscriptions: subscriptions,
         };
         this.refilter(cx);
+        this.sync_menu(cx);
         // Open on the wallpaper that is currently showing.
         if let Some(index) = this.wallpapers.iter().position(|w| this.is_active(w)) {
             this.select(index, window, cx);
@@ -324,7 +329,8 @@ impl Browser {
     fn columns(window: &Window) -> (usize, f32) {
         let insets = window_paddings(window);
         let viewport = window.viewport_size().width - insets.left - insets.right;
-        let width = f32::from(viewport) - PANEL_WIDTH - GAP * 2.;
+        // Grid padding on both sides, plus the panel's outer margin.
+        let width = f32::from(viewport) - PANEL_WIDTH - GAP * 3.;
         let columns = ((width + GAP) / (CARD_MIN_WIDTH + GAP)).floor().max(1.);
         (
             columns as usize,
@@ -332,105 +338,157 @@ impl Browser {
         )
     }
 
-    fn render_title_bar(
-        &self,
-        left: gpui_kit::Pixels,
-        right: gpui_kit::Pixels,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let theme = UiTheme::read(cx);
-        // A small hollow frame as the mark, echoing Graphite's outlined polygons.
-        let mark = div()
-            .size(px(12.))
-            .rounded(px(3.))
-            .border_1()
-            .border_color(theme.colors.foreground);
+    /// Rebuilds the engine menu, so its checks follow the state after every change.
+    fn sync_menu(&mut self, cx: &mut Context<Self>) {
+        let browser = cx.weak_entity();
+        let act = |run: fn(&mut Self, &mut Context<Self>)| {
+            let browser = browser.clone();
+            move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                let _ = browser.update(cx, |this, cx| {
+                    run(this, cx);
+                    this.sync_menu(cx);
+                });
+            }
+        };
+        let items = [
+            MenuItem::new("enabled", "Play wallpapers")
+                .checked(self.config.enabled)
+                .on_click(act(|this, _| {
+                    this.config.enabled = !this.config.enabled;
+                    this.save();
+                    this.ensure_daemon();
+                })),
+            MenuItem::new("paused", "Pause")
+                .checked(self.config.paused)
+                .on_click(act(|this, _| {
+                    this.config.paused = !this.config.paused;
+                    this.save();
+                })),
+            MenuItem::separator(),
+            MenuItem::new("autostart", "Start on login")
+                .checked(self.autostart)
+                .on_click(act(|this, _| {
+                    match engine::set_autostart(!this.autostart) {
+                        Ok(()) => this.autostart = !this.autostart,
+                        Err(e) => this.error = Some(format!("Autostart: {e}").into()),
+                    }
+                })),
+            MenuItem::separator(),
+            MenuItem::new("rescan", "Rescan library").on_click(act(|this, cx| this.rescan(cx))),
+        ];
+        self.menu.update(cx, |menu, cx| menu.set_items(items, cx));
+        cx.notify();
+    }
+
+    fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = UiTheme::read(cx).clone();
+        let colors = theme.colors;
+        let muted = colors.muted_foreground;
+        let live = self.running && self.config.enabled && !self.config.paused;
+        let (label, dot) = match (self.running, self.config.enabled, self.config.paused) {
+            (false, ..) => ("Stopped", colors.warning),
+            (true, false, _) => ("Off", muted),
+            (true, true, true) => ("Paused", muted),
+            (true, true, false) => ("Playing", colors.success),
+        };
+        let clear = colors.background.opacity(0.);
+        // The mark lights up while wallpapers are playing.
+        let cap = if live { colors.success } else { muted };
         TitleBar::new()
-            .rounded_tl(left)
-            .rounded_tr(right)
-            .child(mark)
+            // Clear, so the bar and toolbar read as one header.
+            .bg(clear)
+            .border_color(clear)
+            .child(style::mushroom(1.2, cap, colors.foreground, live))
             .child(
                 div()
                     .text_sm()
-                    .font_weight(FontWeight::MEDIUM)
-                    .child("Kinoko"),
+                    .font_weight(FontWeight::BOLD)
+                    .child("kinoko"),
+            )
+            .child(div().flex_1())
+            .child(
+                // The status pill opens the engine menu.
+                Menu::new(&self.menu, "Engine and library")
+                    .trigger_style_with(move |button| {
+                        style_button(
+                            button,
+                            false,
+                            ButtonVariant::Secondary,
+                            ButtonSize::Xs,
+                            &theme,
+                        )
+                        .rounded_full()
+                        .text_color(muted)
+                    })
+                    .trigger(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .size_1p5()
+                                    .rounded_full()
+                                    .bg(dot)
+                                    .when(live, |d| d.shadow(style::glow(dot, 6.))),
+                            )
+                            .child(label)
+                            .child(
+                                lucide(LucideIcon::ChevronDown)
+                                    .size(px(12.))
+                                    .text_color(muted),
+                            ),
+                    )
+                    .mr(px(UNIT)),
             )
     }
 
     fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = UiTheme::read(cx);
+        let colors = UiTheme::read(cx).colors;
         let tabs = Filter::ALL.iter().fold(
-            Tabs::new("filter").selected(self.filter.value()),
+            Tabs::new("filter")
+                .variant(TabsVariant::Line)
+                .text_colors(colors.foreground, colors.muted_foreground)
+                .selected(self.filter.value()),
             |tabs, (_, value, label)| tabs.item(Tab::new(*value, *value, *label)),
         );
-        let status = match (self.running, self.config.enabled) {
-            (false, _) => ("Stopped", theme.colors.ring),
-            (true, false) => ("Disabled", theme.colors.muted_foreground),
-            (true, true) => ("Running", theme.colors.success),
-        };
 
         div()
             .flex()
             .items_center()
-            .gap(px(UNIT))
-            .px(px(UNIT * 2.))
-            .py(px(UNIT))
-            .border_b_1()
-            .border_color(theme.colors.border)
+            .gap(px(UNIT * 2.))
+            .px(px(GAP))
+            .pb(px(UNIT))
             .child(
                 div()
-                    .w(px(260.))
-                    .child(Input::new(&self.search).aria_label("Search wallpapers")),
+                    .relative()
+                    .w(px(280.))
+                    .child(
+                        Input::new(&self.search)
+                            .rounded_full()
+                            .pl(px(UNIT * 4.))
+                            .aria_label("Search wallpapers"),
+                    )
+                    .child(
+                        lucide(LucideIcon::Search)
+                            .absolute()
+                            .left(px(UNIT * 1.5))
+                            .top(px(9.))
+                            .size(px(14.))
+                            .text_color(colors.muted_foreground),
+                    ),
             )
             .child(
-                tabs.on_change(cx.listener(|this, value: &SharedString, _, cx| {
-                    if let Some((f, ..)) = Filter::ALL.iter().find(|(_, v, _)| *v == value.as_ref())
-                    {
-                        this.filter = *f;
-                        this.refilter(cx);
-                    }
-                })),
-            )
-            .child(div().flex_1())
-            .child(
-                Button::new("rescan")
-                    .variant(ButtonVariant::Outline)
-                    .label("Rescan")
-                    .on_click(cx.listener(|this, _, _, cx| this.rescan(cx))),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .text_sm()
-                    .text_color(theme.colors.muted_foreground)
-                    .child(div().size_2().rounded_full().bg(status.1))
-                    .child(status.0),
-            )
-            .child(labeled(
-                "Pause",
-                Switch::new("paused")
-                    .checked(self.config.paused)
-                    .aria_label("Pause playback")
-                    .on_change(cx.listener(|this, on: &bool, _, cx| {
-                        this.config.paused = *on;
-                        this.save();
-                        cx.notify();
+                tabs.border_b_0()
+                    .on_change(cx.listener(|this, value: &SharedString, _, cx| {
+                        if let Some((f, ..)) =
+                            Filter::ALL.iter().find(|(_, v, _)| *v == value.as_ref())
+                        {
+                            this.filter = *f;
+                            this.refilter(cx);
+                        }
                     })),
-            ))
-            .child(labeled(
-                "Engine",
-                Switch::new("enabled")
-                    .checked(self.config.enabled)
-                    .aria_label("Enable engine")
-                    .on_change(cx.listener(|this, on: &bool, _, cx| {
-                        this.config.enabled = *on;
-                        this.save();
-                        this.ensure_daemon();
-                        cx.notify();
-                    })),
-            ))
+            )
     }
 
     fn render_row(
@@ -446,7 +504,6 @@ impl Browser {
             .gap(px(GAP))
             .px(px(GAP))
             .pb(px(GAP))
-            .h(px(ROW_HEIGHT))
             .children(
                 cards
                     .iter()
@@ -458,61 +515,86 @@ impl Browser {
 
     fn render_card(&self, index: usize, width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = UiTheme::read(cx);
+        let (colors, radius) = (theme.colors, theme.radius.lg);
         let w = &self.wallpapers[index];
         let selected = self.selected == Some(index);
+        let faint = colors.foreground.opacity(0.6);
+        let caption = div()
+            .absolute()
+            .bottom_0()
+            .left_0()
+            .right_0()
+            .flex()
+            .items_end()
+            .gap_2()
+            .px(px(UNIT * 1.5))
+            .pt(px(UNIT * 4.))
+            .pb(px(UNIT))
+            .rounded_b(radius)
+            .bg(linear_gradient(
+                180.,
+                linear_color_stop(black().opacity(0.), 0.),
+                linear_color_stop(black().opacity(0.8), 1.),
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(w.title.clone()),
+            )
+            .child(match kind_icon(w.kind) {
+                Some(icon) => lucide(icon)
+                    .flex_none()
+                    .size(px(14.))
+                    .mb(px(2.))
+                    .text_color(faint)
+                    .into_any_element(),
+                None => div()
+                    .flex_none()
+                    .text_xs()
+                    .text_color(faint)
+                    .child(w.kind.label())
+                    .into_any_element(),
+            });
         div()
             .id(("card", index))
-            .w(px(width))
+            .relative()
             .flex_none()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .rounded(theme.radius.lg)
+            .w(px(width))
+            // Screen-shaped, like the wallpaper itself.
+            .h(px(width * 9. / 16.))
+            .rounded(radius)
             .border_1()
-            .border_color(if selected {
-                style::steel_border()
-            } else {
-                theme.colors.border
-            })
-            .bg(theme.colors.card)
+            .border_color(colors.foreground.opacity(0.06))
+            .bg(colors.muted)
             .cursor_pointer()
-            .when(!w.is_supported(), |d| d.opacity(0.5))
+            .map(|d| match selected {
+                // A cream ring with a gap: drawn as two spread shadows, the later one on top.
+                true => d.shadow(vec![
+                    BoxShadow::new(px(0.), px(0.), colors.foreground.into()).spread_radius(px(4.)),
+                    BoxShadow::new(px(0.), px(0.), colors.background.into()).spread_radius(px(2.)),
+                ]),
+                false => d.hover(move |s| s.border_color(colors.foreground.opacity(0.3))),
+            })
+            .when(!w.is_supported(), |d| d.opacity(0.45))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 this.select(index, window, cx);
                 if event.click_count() >= 2 {
                     this.apply(cx);
                 }
             }))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .relative()
-                    .child(preview(w, CARD_THUMB_EDGE, cx)),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_2()
-                    .py_1p5()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_sm()
-                            .font_weight(FontWeight::MEDIUM)
-                            .child(w.title.clone()),
-                    )
-                    .when(self.is_active(w), |d| d.child(Badge::new("Active")))
-                    .child(Badge::new(w.kind.label()).variant(BadgeVariant::Secondary)),
-            )
+            .child(preview(w, CARD_THUMB_EDGE, radius - px(1.), cx))
+            .when(self.is_active(w), |d| d.child(active_pill(&colors)))
+            .child(caption)
     }
 
     fn render_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = UiTheme::read(cx);
+        let (colors, radius) = (theme.colors, theme.radius.lg);
+        let muted = colors.muted_foreground;
         let panel = div()
             .id("panel")
             .overflow_y_scroll()
@@ -520,47 +602,74 @@ impl Browser {
             .flex_none()
             .flex()
             .flex_col()
-            .gap(px(UNIT * 2.))
-            .p(px(UNIT * 2.))
-            .border_l_1()
-            .border_color(theme.colors.border)
-            .bg(theme.colors.card);
-
+            .gap(px(UNIT * 2.5))
+            .mt(px(UNIT))
+            .mr(px(GAP))
+            .mb(px(GAP))
+            .p(px(GAP))
+            .rounded(theme.radius.xl)
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.card);
         let Some(w) = self.selected_wallpaper() else {
-            return panel
-                .items_center()
-                .justify_center()
-                .text_sm()
-                .text_color(theme.colors.muted_foreground)
-                .child("Select a wallpaper")
-                .child(self.render_autostart(cx));
+            return panel.child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .child(dim_mushroom(3., &colors).mb(px(UNIT)))
+                    .child(
+                        div()
+                            .text_base()
+                            .font_weight(FontWeight::BOLD)
+                            .child("Pick a wallpaper"),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(muted)
+                            .child("Double-click one to set it right away."),
+                    ),
+            );
         };
 
-        let muted = theme.colors.muted_foreground;
         let p = self.config.playback(&w.id);
         let volume = self.volume.read(cx).value().end().round();
         let speed = self.speed.read(cx).value().end();
+        // Panel width less its padding and border.
+        let inner = PANEL_WIDTH - GAP * 2. - 2.;
+        let chips =
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_1p5()
+                .child(Tag::new("kind", w.kind.label()).when_some(kind_icon(w.kind), Tag::icon))
+                .children(w.tags.iter().enumerate().map(|(i, tag)| {
+                    Tag::new(("tag", i), tag.clone()).variant(TagVariant::Outline)
+                }));
         let header = div()
             .flex()
             .flex_col()
-            .gap_1()
+            .gap(px(UNIT * 1.5))
             .child(
                 div()
                     .relative()
-                    .h(px(PANEL_WIDTH * 9. / 16.))
-                    .rounded(theme.radius.lg)
-                    .overflow_hidden()
-                    .child(preview(w, PANEL_THUMB_EDGE, cx)),
+                    .h(px(inner * 9. / 16.))
+                    .rounded(radius)
+                    .bg(colors.muted)
+                    .child(preview(w, PANEL_THUMB_EDGE, radius, cx))
+                    .when(self.is_active(w), |d| d.child(active_pill(&colors))),
             )
             .child(
                 div()
                     .text_xl()
-                    .font_weight(FontWeight::MEDIUM)
+                    .font_weight(FontWeight::BOLD)
                     .child(w.title.clone()),
             )
-            .when(!w.tags.is_empty(), |d| {
-                d.child(div().text_xs().text_color(muted).child(w.tags.join(", ")))
-            });
+            .child(chips);
 
         if !w.is_supported() {
             return panel
@@ -575,75 +684,67 @@ impl Browser {
         panel
             .child(header)
             .child(
-                section("Display", muted)
+                section("Display", &colors)
                     .child(Select::new(&self.target).aria_label("Display"))
                     .child(
                         Button::new("apply")
-                            .label("Apply")
+                            .label("Set as wallpaper")
+                            .w_full()
                             .on_click(cx.listener(|this, _, _, cx| this.apply(cx))),
                     ),
             )
             .child(
-                section("Playback", muted)
+                section("Playback", &colors)
                     .when(is_video, |d| {
-                        d.child(value_row("Volume", format!("{volume:.0}%"), muted))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(UNIT * 2.))
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .child(Slider::new(&self.volume).aria_label("Volume")),
-                                    )
-                                    .child(labeled(
-                                        "Mute",
-                                        Switch::new("muted")
-                                            .checked(p.muted)
-                                            .aria_label("Mute")
-                                            .on_change(cx.listener(|this, on: &bool, _, cx| {
-                                                let on = *on;
-                                                this.update_playback(|p| p.muted = on, cx);
-                                            })),
-                                    )),
-                            )
+                        d.child(
+                            setting_row("Volume", Slider::new(&self.volume).aria_label("Volume"))
+                                .child(readout(format!("{volume:.0}%"), muted))
+                                .child(
+                                    Button::new("muted")
+                                        .variant(ButtonVariant::Ghost)
+                                        .size(ButtonSize::IconSm)
+                                        .aria_label(if p.muted { "Unmute" } else { "Mute" })
+                                        .child(
+                                            lucide(if p.muted {
+                                                LucideIcon::VolumeX
+                                            } else {
+                                                LucideIcon::Volume2
+                                            })
+                                            .size(px(16.))
+                                            .text_color(if p.muted {
+                                                colors.foreground
+                                            } else {
+                                                muted
+                                            }),
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.update_playback(|p| p.muted = !p.muted, cx);
+                                        })),
+                                ),
+                        )
                     })
-                    .child(value_row("Speed", format!("{speed:.2}x"), muted))
-                    .child(Slider::new(&self.speed).aria_label("Playback speed"))
-                    .child(value_row("Scaling", String::new(), muted))
-                    .child(Select::new(&self.scaling).aria_label("Scaling")),
+                    .child(
+                        setting_row(
+                            "Speed",
+                            Slider::new(&self.speed).aria_label("Playback speed"),
+                        )
+                        .child(readout(format!("{speed:.2}x"), muted))
+                        // Room for the mute button above, so the sliders end together.
+                        .when(is_video, |d| d.child(div().flex_none().w(px(28.)))),
+                    )
+                    .child(setting_row(
+                        "Scaling",
+                        Select::new(&self.scaling).aria_label("Scaling"),
+                    )),
             )
-            .child(div().flex_1())
-            .child(self.render_autostart(cx))
-    }
-
-    fn render_autostart(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        labeled(
-            "Start on login",
-            Switch::new("autostart")
-                .checked(self.autostart)
-                .aria_label("Start on login")
-                .on_change(cx.listener(|this, on: &bool, _, cx| {
-                    match engine::set_autostart(*on) {
-                        Ok(()) => this.autostart = *on,
-                        Err(e) => this.error = Some(format!("Autostart: {e}").into()),
-                    }
-                    cx.notify();
-                })),
-        )
     }
 }
 
 impl Render for Browser {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = UiTheme::read(cx);
-        let (bg, fg, font) = (
-            theme.colors.background,
-            theme.colors.foreground,
-            theme.fonts.body.clone(),
-        );
-        let (muted, destructive) = (theme.colors.muted_foreground, theme.colors.destructive);
+        let (colors, font) = (theme.colors, theme.fonts.body.clone());
+        let error_radius = theme.radius.md;
         let columns = Self::columns(window);
         let rows = self.visible.len().div_ceil(columns.0);
 
@@ -651,10 +752,20 @@ impl Render for Browser {
             div()
                 .flex_1()
                 .flex()
+                .flex_col()
                 .items_center()
                 .justify_center()
-                .text_color(muted)
-                .child("No wallpapers match. Install some from the Steam Workshop, then Rescan.")
+                .gap_2()
+                .child(dim_mushroom(4., &colors).mb(px(UNIT)))
+                .child(
+                    div()
+                        .text_lg()
+                        .font_weight(FontWeight::BOLD)
+                        .child("Nothing sprouted here"),
+                )
+                .child(div().text_sm().text_color(colors.muted_foreground).child(
+                    "No wallpapers match. Install some from the Steam Workshop, then Rescan.",
+                ))
                 .into_any_element()
         } else {
             uniform_list(
@@ -667,97 +778,154 @@ impl Render for Browser {
                 }),
             )
             .flex_1()
-            .pt(px(GAP))
+            .pt(px(UNIT))
             .into_any_element()
         };
 
-        // Client-side decorations: rounded corners unless tiled; corner elements with a fill round too.
+        // Client-side decorations: rounded corners unless tiled.
         let radii = window_corner_radii(window, cx);
         let content = div()
             .size_full()
             .flex()
             .flex_col()
-            .bg(bg)
-            .text_color(fg)
+            .bg(colors.background)
+            .text_color(colors.foreground)
             .font_family(font)
             .rounded_tl(radii.top_left)
             .rounded_tr(radii.top_right)
             .rounded_bl(radii.bottom_left)
             .rounded_br(radii.bottom_right)
-            .child(self.render_title_bar(radii.top_left, radii.top_right, cx))
+            .child(self.render_title_bar(cx))
             .child(self.render_toolbar(cx))
             .when_some(self.error.clone(), |d, e| {
                 d.child(
                     div()
-                        .px(px(UNIT * 2.))
-                        .py_1()
+                        .mx(px(GAP))
+                        .mb(px(UNIT))
+                        .px(px(UNIT * 1.5))
+                        .py(px(UNIT))
+                        .rounded(error_radius)
+                        .bg(colors.destructive.opacity(0.12))
                         .text_sm()
-                        .text_color(destructive)
+                        .text_color(colors.destructive)
                         .child(e),
                 )
             })
             .child(
-                div().flex_1().min_h_0().flex().child(grid).child(
-                    div()
-                        .flex()
-                        .rounded_br(radii.bottom_right)
-                        .child(self.render_panel(cx)),
-                ),
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .child(grid)
+                    .child(self.render_panel(cx)),
             );
         window_border().child(content)
     }
 }
 
-fn preview(w: &Wallpaper, edge: u32, cx: &App) -> AnyElement {
-    let theme = UiTheme::read(cx);
-    let placeholder = div()
-        .absolute()
-        .inset_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(theme.colors.muted)
-        .text_xs()
-        .text_color(theme.colors.muted_foreground);
+fn preview(w: &Wallpaper, edge: u32, radius: Pixels, cx: &App) -> AnyElement {
+    let colors = UiTheme::read(cx).colors;
     match &w.preview {
         // Absolute so the image's natural size never drives layout.
         Some(path) => img(thumbnail(path.clone(), edge))
             .absolute()
             .inset_0()
             .size_full()
+            .rounded(radius)
             .object_fit(ObjectFit::Cover)
             .into_any_element(),
-        None => placeholder.child("No preview").into_any_element(),
+        None => div()
+            .absolute()
+            .inset_0()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_2()
+            .text_xs()
+            .text_color(colors.muted_foreground)
+            .child(dim_mushroom(2., &colors))
+            .child("No preview")
+            .into_any_element(),
     }
 }
 
-fn labeled(label: &'static str, control: impl IntoElement) -> impl IntoElement {
+/// Icons for the kinds that play; the rest keep their name.
+fn kind_icon(kind: Kind) -> Option<LucideIcon> {
+    match kind {
+        Kind::Video => Some(LucideIcon::Film),
+        Kind::Image => Some(LucideIcon::Image),
+        _ => None,
+    }
+}
+
+/// The mark, unlit: for empty states and missing previews.
+fn dim_mushroom(scale: f32, colors: &UiColors) -> Div {
+    let tone = colors.muted_foreground;
+    style::mushroom(scale, tone.opacity(0.35), tone.opacity(0.2), false)
+}
+
+/// Marks a wallpaper that is assigned to a display, over its preview.
+fn active_pill(colors: &UiColors) -> impl IntoElement {
+    div()
+        .absolute()
+        .top(px(UNIT))
+        .left(px(UNIT))
+        .flex()
+        .items_center()
+        .gap_1p5()
+        .h(px(20.))
+        .px_2()
+        .rounded_full()
+        .bg(black().opacity(0.6))
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(colors.foreground)
+        .child(
+            div()
+                .size_1p5()
+                .rounded_full()
+                .bg(colors.success)
+                .shadow(style::glow(colors.success, 6.)),
+        )
+        .child("Active")
+}
+
+/// A small label followed by a hairline that runs to the edge.
+fn section(title: &'static str, colors: &UiColors) -> Div {
+    div().flex().flex_col().gap(px(UNIT * 1.5)).child(
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_xs()
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(colors.muted_foreground)
+            .child(title)
+            .child(div().flex_1().h(px(1.)).bg(colors.border)),
+    )
+}
+
+/// A label, then a control that fills the rest of the row.
+fn setting_row(label: &'static str, control: impl IntoElement) -> Div {
     div()
         .flex()
         .items_center()
-        .gap_2()
+        .gap(px(UNIT * 1.5))
+        .h(px(32.))
         .text_sm()
-        .child(label)
-        .child(control)
+        .child(div().flex_none().w(px(56.)).child(label))
+        .child(div().flex_1().min_w_0().child(control))
 }
 
-fn section(title: &'static str, muted: impl Into<gpui_kit::Hsla>) -> gpui_kit::Div {
+/// A slider's value, right-aligned so the sliders above and below line up.
+fn readout(value: String, muted: impl Into<Hsla>) -> impl IntoElement {
     div()
+        .flex_none()
+        .w(px(40.))
         .flex()
-        .flex_col()
-        .gap_2()
-        .child(div().text_xs().text_color(muted).child(title))
-}
-
-fn value_row(
-    label: &'static str,
-    value: String,
-    muted: impl Into<gpui_kit::Hsla>,
-) -> impl IntoElement {
-    div()
-        .flex()
-        .justify_between()
+        .justify_end()
         .text_sm()
-        .child(label)
-        .child(div().text_color(muted).child(value))
+        .text_color(muted)
+        .child(value)
 }

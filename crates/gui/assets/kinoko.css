@@ -1,0 +1,44 @@
+/*
+  Kinoko: the forest floor at night. Warm earth neutrals, cap cream for actions,
+  and foxfire (the glow of bioluminescent mushrooms) only for what is alive right now:
+  the running engine and the wallpaper on screen. That one is the success slot.
+  Dark only, so light and dark share one block. Names are shadcn slots.
+*/
+:root, .dark {
+  --background: #131210;            /* night soil */
+  --foreground: #ede5d5;            /* cap cream */
+  --card: #1a1816;                  /* leaf litter: lifted surfaces */
+  --card-foreground: #ede5d5;
+  --popover: #201d1a;
+  --popover-foreground: #ede5d5;
+  --primary: #ede5d5;               /* cap cream: actions, checked controls */
+  --primary-foreground: #171512;
+  --secondary: #24211d;
+  --secondary-foreground: #ede5d5;
+  --muted: #2c2925;                 /* slider tracks, placeholders */
+  --muted-foreground: #9b9384;      /* gills */
+  --accent: #27241f;                /* hover fill */
+  --accent-foreground: #ede5d5;
+  --destructive: #ee7b62;           /* amanita */
+  --destructive-foreground: #1a0c07;
+  --success: #bde172;               /* foxfire */
+  --success-foreground: #141a0b;
+  --warning: #e9a557;               /* chanterelle */
+  --warning-foreground: #1a1006;
+  --info: #8cb8c8;
+  --info-foreground: #0a1418;
+  --link: #ede5d5;
+  --border: #2a2622;
+  --input: #36322c;
+  --ring: #8f8676;
+  --radius: 16px;                   /* soft caps: controls come out nearly round */
+  --sidebar: #131210;
+  --sidebar-foreground: #ede5d5;
+  --sidebar-muted-foreground: #9b9384;
+  --sidebar-primary: #ede5d5;
+  --sidebar-primary-foreground: #171512;
+  --sidebar-accent: #24211d;
+  --sidebar-accent-foreground: #ede5d5;
+  --sidebar-border: #2a2622;
+  --sidebar-ring: #8f8676;
+}

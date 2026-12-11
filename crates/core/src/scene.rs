@@ -575,7 +575,10 @@ impl System<'_> {
         let trail = match definition.renderer {
             Renderer::Sprite => None,
             Renderer::SpriteTrail { length, max } => Some([length, max]),
-            Renderer::RopeTrail { length } => Some([length, f32::MAX]),
+            // A rope is `length` seconds of motion long, in scene units. The shader also scales
+            // trails by size, which the renderer divides out of the velocity, and by the
+            // texture's aspect, divided out here.
+            Renderer::RopeTrail { length } => Some([length / aspect(&material, ctx), f32::MAX]),
         };
         if let Some([length, max]) = trail {
             let lengths = vec![length, max, 0., 0.];
@@ -840,6 +843,23 @@ fn pass(
         textures,
         target: None,
     })
+}
+
+/// A particle's height over its width as the shader draws it: a sprite sheet frame's, else its
+/// texture's.
+fn aspect(material: &Pass, ctx: &Ctx) -> f32 {
+    if let Some((_, sheet)) = sheet(material, ctx) {
+        let [w, h] = sheet.size;
+        return h / w;
+    }
+    let image = material
+        .textures
+        .iter()
+        .find_map(|(unit, input)| match input {
+            Input::Image(n) if *unit == 0 => ctx.images.get(n),
+            _ => None,
+        });
+    image.map_or(1., |i| i.height as f32 / i.width as f32)
 }
 
 /// The sprite sheet a particle material draws from on unit 0, with its texture.

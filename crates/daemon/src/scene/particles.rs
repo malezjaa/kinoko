@@ -35,6 +35,8 @@ struct Node {
     blend: Blend,
     /// Moves each quad by this many seconds of its velocity: rope trails hang behind.
     lag: f32,
+    /// Rope trails pass velocity over size, so the shader's trail doesn't grow with size.
+    rope: bool,
     /// System space to scene space.
     model: [f32; 16],
     vertices: glow::Buffer,
@@ -116,9 +118,9 @@ unsafe fn grow(
 
 impl Node {
     unsafe fn new(gl: &glow::Context, system: &Particles, step: Step) -> Result<Self> {
-        let lag = match system.definition.renderer {
-            Renderer::RopeTrail { length } => -length / 2.,
-            _ => 0.,
+        let (lag, rope) = match system.definition.renderer {
+            Renderer::RopeTrail { length } => (-length / 2., true),
+            _ => (0., false),
         };
         let quads = system.max as u32;
         let indices: Vec<u8> = (0..quads)
@@ -135,6 +137,7 @@ impl Node {
                 step,
                 blend: system.blend,
                 lag,
+                rope,
                 #[rustfmt::skip]
                 model: [
                     a, b, 0., 0.,
@@ -160,7 +163,11 @@ impl Node {
             let [x, y, z] = std::array::from_fn(|i| p.position[i] + p.velocity[i] * self.lag);
             let [r, g, b] = p.color;
             let [rx, ry, rz] = p.rotation;
-            let [vx, vy, vz] = p.velocity;
+            let stretch = match self.rope {
+                true => 1. / p.size.max(1e-3),
+                false => 1.,
+            };
+            let [vx, vy, vz] = p.velocity.map(|v| v * stretch);
             for [u, v] in CORNERS {
                 self.scratch.extend_from_slice(&[
                     x, y, z, u, v, rz, p.size, r, g, b, p.alpha, rx, ry, vx, vy, vz, p.frame,

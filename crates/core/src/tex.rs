@@ -90,7 +90,7 @@ fn read(data: &[u8]) -> io::Result<(Image, Option<Frames>)> {
     let format = r.u32()?;
     let flags = r.u32()?;
     let _texture_size = (r.u32()?, r.u32()?);
-    let _image_size = (r.u32()?, r.u32()?);
+    let (image_width, image_height) = (r.u32()?, r.u32()?);
     let _unknown = r.u32()?;
     let version = match r.tag()? {
         "TEXB0001" => 1,
@@ -172,6 +172,11 @@ fn read(data: &[u8]) -> io::Result<(Image, Option<Frames>)> {
         }
     } else {
         to_rgba(format, mip.width, mip.height, &bytes)?
+    };
+    // Textures are padded to a power of two; sheets keep it, as their frames index the padded image.
+    let full = match frames {
+        Some(_) => full,
+        None => crop(&full, [0., 0., image_width as f32, image_height as f32]),
     };
     let clamp = flags & FLAG_CLAMP != 0;
     Ok((Image { clamp, ..full }, frames))

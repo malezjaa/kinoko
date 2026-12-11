@@ -8,6 +8,7 @@ pub mod shader;
 pub mod state;
 pub mod steam;
 pub mod tex;
+pub mod text;
 
 pub use config::{Config, Playback, Scaling};
 pub use project::{Kind, Wallpaper};

@@ -60,7 +60,7 @@ pub const DXT5: u32 = 4;
 pub const DXT3: u32 = 6;
 pub const DXT1: u32 = 7;
 const RG88: u32 = 8;
-const R8: u32 = 9;
+pub(crate) const R8: u32 = 9;
 /// The texture is a sprite sheet with a frame table after the images.
 const FLAG_GIF: u32 = 4;
 const FLAG_CLAMP: u32 = 2;

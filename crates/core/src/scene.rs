@@ -13,6 +13,7 @@ use crate::particle::{self, Overrides, Renderer};
 use crate::pkg::{Package, invalid};
 use crate::shader;
 use crate::tex::{self, Image, Video};
+use crate::text;
 
 pub struct Scene {
     /// Size in scene units; layers are placed in this space, y up.
@@ -216,6 +217,7 @@ impl Scene {
             decode,
             images: HashMap::new(),
             videos: HashMap::new(),
+            fonts: HashMap::new(),
         };
         let mut out = Self {
             width,
@@ -242,14 +244,20 @@ impl Scene {
                 }
                 continue;
             }
-            let built = match (str("image"), str("particle")) {
-                (Some(model), _) => {
+            let built = match (str("image"), str("particle"), o.get("text")) {
+                (Some(model), ..) => {
                     let name = str("name").unwrap_or(model);
-                    layer(o, name, model, &by_id, &mut ctx, &mut out.skipped)
+                    image_layer(o, name, model, &by_id, &mut ctx, &mut out.skipped)
                         .map(|l| l.map(Object::Layer))
                         .map_err(|e| (name, e))
                 }
-                (None, Some(file)) => {
+                (None, None, Some(_)) => {
+                    let name = str("name").unwrap_or("text");
+                    text_layer(o, name, &by_id, &mut ctx, &mut out.skipped)
+                        .map(|l| l.map(Object::Layer))
+                        .map_err(|e| (name, e))
+                }
+                (None, Some(file), _) => {
                     let name = str("name").unwrap_or(file);
                     particles(o, name, file, &by_id, &mut ctx, &mut out.skipped)
                         .map(|p| p.map(Object::Particles))
@@ -303,6 +311,8 @@ struct Ctx<'a> {
     decode: bool,
     images: HashMap<String, Image>,
     videos: HashMap<String, Video>,
+    /// Fonts text layers use, by their name in the scene.
+    fonts: HashMap<String, ab_glyph::FontVec>,
 }
 
 /// Where a pass's material lives, and the buffers it may name.
@@ -322,10 +332,96 @@ struct Scope<'a> {
 }
 
 /// Builds one image object's layer; `None` for hidden layers and ones that only matter with effects.
+fn image_layer(
+    o: &Map<String, Value>,
+    name: &str,
+    model: &str,
+    by_id: &HashMap<i64, &Map<String, Value>>,
+    ctx: &mut Ctx,
+    skipped: &mut Vec<String>,
+) -> io::Result<Option<Layer>> {
+    let model = ctx
+        .files
+        .json(model)
+        .ok_or_else(|| invalid("model is missing"))?;
+    layer(o, name, &model, None, by_id, ctx, skipped)
+}
+
+/// Builds a text object's layer: its text rasterized into a texture that WE's font material
+/// tints. `None` when hidden.
+fn text_layer(
+    o: &Map<String, Value>,
+    name: &str,
+    by_id: &HashMap<i64, &Map<String, Value>>,
+    ctx: &mut Ctx,
+    skipped: &mut Vec<String>,
+) -> io::Result<Option<Layer>> {
+    let props = ctx.props;
+    if world(o, by_id, &props, 0).is_none() {
+        return Ok(None);
+    }
+    let font_name = o.get("font").and_then(Value::as_str).unwrap_or_default();
+    if !ctx.fonts.contains_key(font_name) {
+        let bytes = font_file(font_name, ctx.files)
+            .ok_or_else(|| invalid(&format!("font {font_name} is missing")))?;
+        ctx.fonts.insert(font_name.to_owned(), text::font(bytes)?);
+    }
+    let string = |key: &str| props.string(o.get(key)).unwrap_or_default();
+    let style = text::Style {
+        pointsize: props.float(o.get("pointsize"), 32.),
+        padding: props.float(o.get("padding"), 0.),
+        size: vec2(&props.floats(o.get("size"), &[0., 0.])),
+        align: [
+            text::Align::parse(&string("horizontalalign")),
+            text::Align::parse(&string("verticalalign")),
+        ],
+        max_width: props
+            .bool(o.get("limitwidth"), false)
+            .then(|| props.float(o.get("maxwidth"), 0.))
+            .filter(|w| *w > 0.),
+        max_rows: props
+            .bool(o.get("limitrows"), false)
+            .then(|| props.float(o.get("maxrows"), 1.) as usize),
+    };
+    let raster = text::raster(&ctx.fonts[font_name], &string("text"), &style);
+    let key = format!("text {}", o.get("id").map_or(Value::Null, Value::clone));
+    ctx.images.insert(key.clone(), raster.image);
+    let model = json!({"material": "materials/fonts/basefont.json", "textures": [key]});
+    let quad = Quad {
+        size: raster.size,
+        centre: raster.centre,
+    };
+    layer(o, name, &model, Some(quad), by_id, ctx, skipped)
+}
+
+/// A font file: the scene's or WE's, or for WE's `systemfont_<family>` the system's closest.
+fn font_file(name: &str, files: &Files) -> Option<Vec<u8>> {
+    let system = name.strip_prefix("systemfont_").and_then(|family| {
+        let out = std::process::Command::new("fc-match")
+            .args(["-f", "%{file}", family])
+            .output()
+            .ok()?;
+        fs::read(String::from_utf8(out.stdout).ok()?).ok()
+    });
+    system
+        .or_else(|| files.read(name))
+        .or_else(|| files.read("fonts/NotoSans-Regular.ttf"))
+}
+
+/// Where a layer's quad goes when its texture decides it rather than the object's size: its size
+/// and its centre from the object's origin, in layer units.
+struct Quad {
+    size: [f32; 2],
+    centre: [f32; 2],
+}
+
+/// Builds a layer from its model (an image's model file, or what stands in for one); `None` for
+/// hidden layers and ones that only matter with effects.
 fn layer(
     o: &Map<String, Value>,
     name: &str,
-    model_name: &str,
+    model: &Value,
+    quad: Option<Quad>,
     by_id: &HashMap<i64, &Map<String, Value>>,
     ctx: &mut Ctx,
     skipped: &mut Vec<String>,
@@ -334,10 +430,6 @@ fn layer(
     let Some(world) = world(o, by_id, &props, 0) else {
         return Ok(None);
     };
-    let model = ctx
-        .files
-        .json(model_name)
-        .ok_or_else(|| invalid("model is missing"))?;
     // Fullscreen layers are passthrough layers over the whole scene. Their own material samples
     // the frame with uvs, upside down under GL; composelayer finds it by screen position.
     let fullscreen = model["fullscreen"] == true;
@@ -356,7 +448,8 @@ fn layer(
     let alpha = props.float(o.get("alpha"), 1.);
     // The stock image shaders take alpha and brightness under these material keys.
     let object = json!({"Alpha": alpha, "Brightness": brightness});
-    let mut material = pass(mat_pass, &Value::Null, &object, &Scope::default(), ctx)?;
+    // A model naming textures stands in for the scene picking them.
+    let mut material = pass(mat_pass, model, &object, &Scope::default(), ctx)?;
     if material
         .textures
         .iter()
@@ -382,16 +475,19 @@ fn layer(
             Input::Buffer(_) | Input::Frame => None,
         })
         .map_or([1., 1.], |size| size.map(|v| v as f32));
-    let [w, h] = match fullscreen {
-        true => ctx.scene,
-        false => vec2(&props.floats(o.get("size"), &natural)),
+    let [w, h] = match (fullscreen, &quad) {
+        (true, _) => ctx.scene,
+        (false, Some(q)) => q.size,
+        (false, None) => vec2(&props.floats(o.get("size"), &natural)),
     };
     if w <= 0. || h <= 0. {
         return Err(invalid("layer has no size"));
     }
+    let [cx, cy] = quad.map_or([0., 0.], |q| q.centre);
     let corners = match fullscreen {
         true => [[0., h], [w, h], [0., 0.], [w, 0.]],
-        false => [[-w, h], [w, h], [-w, -h], [w, -h]].map(|[x, y]| world.apply([x / 2., y / 2.])),
+        false => [[-w, h], [w, h], [-w, -h], [w, -h]]
+            .map(|[x, y]| world.apply([x / 2. + cx, y / 2. + cy])),
     };
     // Effects run at the texture's resolution; solid layers have none and use their size.
     let [bw, bh] = match natural {
@@ -1038,6 +1134,14 @@ impl Props<'_> {
 
     fn float(&self, v: Option<&Value>, default: f32) -> f32 {
         self.floats(v, &[default])[0]
+    }
+
+    fn string(&self, v: Option<&Value>) -> Option<String> {
+        match v.map(|v| self.resolve(v)).as_deref()? {
+            Value::String(s) => Some(s.clone()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        }
     }
 
     fn bool(&self, v: Option<&Value>, default: bool) -> bool {

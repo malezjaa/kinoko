@@ -30,7 +30,7 @@ const VERSION: &str = "#version 150 compatibility\n";
 /// 1 premultiplied (screen), 2 faded to white by alpha (multiply), 3 blended in here over
 /// `k_Frame`, a copy of the frame so far, with WE's `colorBlendMode` `k_Blend` (its
 /// `common_blending.h`, with the alpha as opacity). WE's `common.h` swaps `min`/`max` arguments,
-/// so both are always vec3 here.
+/// so both are always vec3 here, and effects may declare their own `mod`, hiding GLSL's.
 const BLEND_STEP: &str = "
 #undef main
 uniform int k_Mode;
@@ -45,7 +45,7 @@ vec3 k_toHsl(vec3 c) {
     return vec3(fract(h / 6.0), s, l);
 }
 vec3 k_toRgb(vec3 c) {
-    vec3 k = clamp(abs(mod(c.x * 6.0 + vec3(0.0, 4.0, 2.0), 6.0) - 3.0) - 1.0, 0.0, 1.0);
+    vec3 k = clamp(abs(fract(c.x + vec3(0.0, 4.0, 2.0) / 6.0) * 6.0 - 3.0) - 1.0, 0.0, 1.0);
     return c.z + c.y * (k - 0.5) * (1.0 - abs(2.0 * c.z - 1.0));
 }
 vec3 k_overlay(vec3 a, vec3 b) {

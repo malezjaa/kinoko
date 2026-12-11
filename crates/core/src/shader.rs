@@ -8,6 +8,8 @@ use serde_json::Value;
 
 use crate::pkg::invalid;
 
+mod hlsl;
+
 /// HLSL names WE shaders use, mapped to GLSL.
 const PRELUDE: &str = "#define GLSL 1
 #define mul(x, y) ((y) * (x))
@@ -29,9 +31,7 @@ const PRELUDE: &str = "#define GLSL 1
 #define float2 vec2
 #define float3 vec3
 #define float4 vec4
-// HLSL takes a scalar on either side; GLSL only second, or only matching types for pow.
-#define max(x, y) max(y, x)
-#define min(x, y) min(y, x)
+// HLSL takes a scalar on either side; GLSL only matching types for pow.
 #define pow(x, y) pow((x) + (y) * 0.0, (y) + (x) * 0.0)
 ";
 
@@ -55,11 +55,14 @@ impl Source {
         let stage = |ext| {
             let file = format!("{name}.{ext}");
             let src = read(&file).ok_or_else(|| invalid(&format!("shader {file} is missing")))?;
-            inline_includes(&src, read, &mut HashSet::new(), 0).map(|s| hoist_samplers(&s))
+            let src = inline_includes(&src, read, &mut HashSet::new(), 0)?;
+            Ok::<_, io::Error>(hoist_samplers(&drop_stray_endifs(&src)))
         };
+        let vertex = stage("vert")?;
+        let fragment = hlsl::varyings(&vertex, &stage("frag")?);
         Ok(Self {
-            vertex: stage("vert")?,
-            fragment: stage("frag")?,
+            vertex: hlsl::fix(&vertex),
+            fragment: hlsl::fix(&fragment),
         })
     }
 
@@ -91,7 +94,8 @@ impl Source {
             .iter()
             .map(|(k, v)| format!("#define {k} {v}\n"))
             .collect();
-        let stage = |src: &str| format!("{defines}{PRELUDE}{src}");
+        let helpers = &*hlsl::HELPERS;
+        let stage = |src: &str| format!("{defines}{PRELUDE}{helpers}{src}");
         (stage(&self.vertex), stage(&self.fragment))
     }
 
@@ -130,6 +134,24 @@ fn inline_includes(
         out.push('\n');
     }
     Ok(out)
+}
+
+/// Drops `#endif`s that close nothing, which WE's compiler lets through.
+fn drop_stray_endifs(src: &str) -> String {
+    let mut depth = 0u32;
+    let mut out = String::with_capacity(src.len());
+    for line in src.lines() {
+        let directive = line.trim_start().strip_prefix('#').map(str::trim_start);
+        match directive {
+            Some(d) if d.starts_with("if") => depth += 1,
+            Some(d) if d.starts_with("endif") && depth == 0 => continue,
+            Some(d) if d.starts_with("endif") => depth -= 1,
+            _ => {}
+        }
+        out += line;
+        out.push('\n');
+    }
+    out
 }
 
 /// Moves sampler declarations to the top: shaders declare them after the includes whose
@@ -200,7 +222,7 @@ mod tests {
                      uniform lowp float g_Speed; // {\"material\":\"speed\",\"default\":1}\n\
                      uniform float g_Time;\n\
                      uniform sampler2D g_Texture1; // {\"default\":\"util/noflow\",\"combo\":\"MASK\"}\n\
-                     #if MASK\nuniform sampler2D g_Texture1;\n#endif\n\
+                     #if MASK\nuniform sampler2D g_Texture1;\n#endif\n#endif\n\
                      void main() {}"
                 }
                 "common.h" => "float shared;",
@@ -221,6 +243,11 @@ mod tests {
         // Samplers come before the included code that uses them, declared once.
         assert!(s.fragment.starts_with("uniform sampler2D g_Texture1;"));
         assert_eq!(s.fragment.matches("sampler2D g_Texture1").count(), 1);
+        assert_eq!(
+            s.fragment.matches("#endif").count(),
+            1,
+            "the stray #endif goes"
+        );
         assert_eq!(s.combos(), BTreeMap::from([("NOISE".into(), 1)]));
         let u = s.uniforms();
         assert_eq!(u.len(), 2, "g_Time has no annotation");

@@ -35,6 +35,27 @@ const PRELUDE: &str = "#define GLSL 1
 #define pow(x, y) pow((x) + (y) * 0.0, (y) + (x) * 0.0)
 ";
 
+/// How many point lights lit materials take: the size of `LIGHTING_V1`'s arrays.
+pub const MAX_LIGHTS: usize = 4;
+
+/// What WE generates for `#require LightingV1`, which its assets don't ship: the scene's point
+/// lights through `common_pbr_2.h`, which lit shaders include before it. The renderer sets the
+/// `k_Light` uniforms from the scene's lights; falloff is radius, then exponent.
+const LIGHTING_V1: &str = "uniform int k_LightCount;
+uniform vec3 k_LightOrigin[4];
+uniform vec3 k_LightColor[4];
+uniform vec2 k_LightFalloff[4];
+vec3 PerformLighting_V1(vec3 worldPos, vec3 albedo, vec3 normal, vec3 viewDir, vec3 specularTint,
+        vec3 baseReflectance, float roughness, float metallic) {
+    vec3 sum = vec3(0.0);
+    for (int i = 0; i < k_LightCount; i++) {
+        sum += ComputePBRLightShadow(normal, k_LightOrigin[i] - worldPos, viewDir, albedo,
+            k_LightColor[i], k_LightFalloff[i].x, k_LightFalloff[i].y, specularTint,
+            baseReflectance, roughness, metallic, 1.0);
+    }
+    return sum;
+}";
+
 /// A vertex and fragment shader pair with its includes inlined.
 pub struct Source {
     pub vertex: String,
@@ -127,7 +148,8 @@ fn inline_includes(
                 out += &inline_includes(&inner, read, seen, depth + 1)?;
             }
             Some(_) => {}
-            // WE generates the code `#require` names (lighting) itself; it isn't in the assets.
+            // WE generates the code `#require` names itself; it isn't in the assets.
+            None if line.trim() == "#require LightingV1" => out += LIGHTING_V1,
             None if line.trim().starts_with("#require") => {}
             None => out += line,
         }
@@ -215,7 +237,7 @@ mod tests {
     fn files(name: &str) -> Option<String> {
         Some(
             match name {
-                "fx.vert" => "#include \"common.h\"\n#require LightingV1\nvoid main() {}",
+                "fx.vert" => "#include \"common.h\"\n#require Other\nvoid main() {}",
                 "fx.frag" => {
                     "// [COMBO] {\"material\":\"m\",\"combo\":\"NOISE\",\"type\":\"options\",\"default\":1}\n\
                      #include \"common.h\"\n#include \"extra.h\"\n\
@@ -223,7 +245,7 @@ mod tests {
                      uniform float g_Time;\n\
                      uniform sampler2D g_Texture1; // {\"default\":\"util/noflow\",\"combo\":\"MASK\"}\n\
                      #if MASK\nuniform sampler2D g_Texture1;\n#endif\n#endif\n\
-                     void main() {}"
+                     #require LightingV1\nvoid main() {}"
                 }
                 "common.h" => "float shared;",
                 "extra.h" => "#include \"common.h\"\nfloat extra;",
@@ -240,6 +262,7 @@ mod tests {
         assert_eq!(s.fragment.matches("float shared;").count(), 1);
         assert_eq!(s.vertex.matches("float shared;").count(), 1);
         assert!(!s.vertex.contains("#require"));
+        assert!(s.fragment.contains("vec3 PerformLighting_V1("));
         // Samplers come before the included code that uses them, declared once.
         assert!(s.fragment.starts_with("uniform sampler2D g_Texture1;"));
         assert_eq!(s.fragment.matches("sampler2D g_Texture1").count(), 1);

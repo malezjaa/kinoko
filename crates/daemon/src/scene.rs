@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use glow::HasContext;
 use kinoko_core::Scaling;
-use kinoko_core::scene::{Blend, Input, Layer, Object, PREVIOUS, Particles, Pass, Scene};
+use kinoko_core::scene::{Blend, Input, Layer, Light, Object, PREVIOUS, Particles, Pass, Scene};
 use kinoko_core::tex::Image;
 
 use crate::Result;
@@ -122,7 +122,8 @@ const MAX_STEP: f32 = 0.1;
 /// Uniforms the engine sets on every shader, rather than the material.
 struct Program {
     id: glow::Program,
-    mvp: [Option<glow::UniformLocation>; 2],
+    /// Scene space to clip space. Models sit in scene space, so their view projection is it too.
+    mvp: [Option<glow::UniformLocation>; 3],
     time: Option<glow::UniformLocation>,
     frametime: Option<glow::UniformLocation>,
     screen: Option<glow::UniformLocation>,
@@ -184,6 +185,9 @@ pub struct ScenePlayer {
     textures: Vec<glow::Texture>,
     videos: Vec<video::Video>,
     items: Vec<Item>,
+    /// What lit materials take: the scene's ambient colour and its point lights.
+    ambient: [f32; 3],
+    lights: Vec<Light>,
     /// The copy of the frame `Blend::Mode` layers blend over, and its size.
     frame: Option<(glow::Texture, [i32; 2])>,
     width: f32,
@@ -214,6 +218,8 @@ impl ScenePlayer {
             textures: Vec::new(),
             videos: Vec::new(),
             items: Vec::new(),
+            ambient: scene.ambient,
+            lights: std::mem::take(&mut scene.lights),
             frame: None,
             width: scene.width,
             height: scene.height,
@@ -509,6 +515,7 @@ impl ScenePlayer {
             mvp: [
                 loc("g_ModelViewProjectionMatrix"),
                 loc("g_EffectModelViewProjectionMatrix"),
+                loc("g_ViewProjectionMatrix"),
             ],
             time: loc("g_Time"),
             frametime: loc("g_Frametime"),
@@ -553,9 +560,37 @@ impl ScenePlayer {
             }
             // Far in front, so trails turn their faces to the screen.
             gl.uniform_3_f32(loc("g_EyePosition").as_ref(), 0., 0., 1e5);
+            self.light(&loc);
         }
         cache.insert(key, self.programs.len() - 1);
         Ok(self.programs.len() - 1)
+    }
+
+    /// Sets the scene's lights on the current program, for `LightingV1` (see `kinoko_core::shader`).
+    // shortcut: a lit layer drawn into a buffer for its effects is lit in the buffer's space, not
+    // the scene's; no lit layer in the library has effects. Draw it by its corners if one does.
+    unsafe fn light(&self, loc: &dyn Fn(&str) -> Option<glow::UniformLocation>) {
+        let gl = &self.gl;
+        let each =
+            |f: fn(&Light) -> Vec<f32>| -> Vec<f32> { self.lights.iter().flat_map(f).collect() };
+        unsafe {
+            gl.uniform_3_f32_slice(loc("g_LightAmbientColor").as_ref(), &self.ambient);
+            #[rustfmt::skip]
+            gl.uniform_matrix_3_f32_slice(loc("g_NormalModelMatrix").as_ref(), false, &[
+                1., 0., 0.,
+                0., 1., 0.,
+                0., 0., 1.,
+            ]);
+            gl.uniform_1_i32(loc("k_LightCount").as_ref(), self.lights.len() as i32);
+            if !self.lights.is_empty() {
+                gl.uniform_3_f32_slice(loc("k_LightOrigin").as_ref(), &each(|l| l.origin.to_vec()));
+                gl.uniform_3_f32_slice(loc("k_LightColor").as_ref(), &each(|l| l.color.to_vec()));
+                gl.uniform_2_f32_slice(
+                    loc("k_LightFalloff").as_ref(),
+                    &each(|l| vec![l.radius, l.exponent]),
+                );
+            }
+        }
     }
 
     /// Advances the scene by the time since the last frame, then draws it into the default

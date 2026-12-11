@@ -25,6 +25,9 @@ pub struct Scene {
     pub images: HashMap<String, Image>,
     /// Video textures, by name, likewise.
     pub videos: HashMap<String, Video>,
+    /// What lights lit materials: a colour everywhere, and point lights.
+    pub ambient: [f32; 3],
+    pub lights: Vec<Light>,
     /// Layers and effects that were left out, and why.
     pub skipped: Vec<String>,
 }
@@ -62,6 +65,17 @@ pub struct Particles {
     pub max: usize,
     /// Systems that run off this one, drawn after it.
     pub children: Vec<Child>,
+}
+
+/// A point light, in scene space.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Light {
+    pub origin: [f32; 3],
+    /// Colour times intensity.
+    pub color: [f32; 3],
+    /// Where it fades out, and how its strength falls towards there.
+    pub radius: f32,
+    pub exponent: f32,
 }
 
 pub struct Child {
@@ -200,10 +214,24 @@ impl Scene {
             objects: Vec::new(),
             images: HashMap::new(),
             videos: HashMap::new(),
+            ambient: vec3(&props.floats(general.get("ambientcolor"), &[0., 0., 0.])),
+            lights: Vec::new(),
             skipped: Vec::new(),
         };
         for o in &objects {
             let str = |key| o.get(key).and_then(Value::as_str);
+            if let Some(kind) = str("light") {
+                let name = str("name").filter(|n| !n.is_empty()).unwrap_or(kind);
+                match light(o, kind, &by_id, &props) {
+                    Ok(Some(_)) if out.lights.len() == shader::MAX_LIGHTS => out
+                        .skipped
+                        .push(format!("{name}: past the {} lights", shader::MAX_LIGHTS)),
+                    Ok(Some(l)) => out.lights.push(l),
+                    Ok(None) => {}
+                    Err(e) => out.skipped.push(format!("{name}: {e}")),
+                }
+                continue;
+            }
             let built = match (str("image"), str("particle")) {
                 (Some(model), _) => {
                     let name = str("name").unwrap_or(model);
@@ -406,6 +434,33 @@ fn layer(
         size,
         material,
         effects,
+    }))
+}
+
+/// A light object; `None` when it or a parent is hidden.
+fn light(
+    o: &Map<String, Value>,
+    kind: &str,
+    by_id: &HashMap<i64, &Map<String, Value>>,
+    props: &Props,
+) -> io::Result<Option<Light>> {
+    if !matches!(kind, "point" | "lpoint") {
+        return Err(invalid(&format!("{kind} lights are not supported yet")));
+    }
+    let Some(world) = world(o, by_id, props, 0) else {
+        return Ok(None);
+    };
+    let [x, y] = world.apply([0., 0.]);
+    let z = props.floats(o.get("origin"), &[0.; 3])[2];
+    let intensity = props.float(o.get("intensity"), 1.);
+    let color = vec3(&props.floats(o.get("color"), &[1.; 3]));
+    // The radius divides the distance: it must not be zero.
+    let radius = props.float(o.get("radius"), 1.);
+    Ok(Some(Light {
+        origin: [x, y, z],
+        color: color.map(|c| c * intensity),
+        radius: if radius > 0. { radius } else { 1. },
+        exponent: props.float(o.get("exponent"), 2.),
     }))
 }
 
@@ -748,10 +803,8 @@ fn pass(
         combos.insert("BLENDMODE".to_owned(), 0);
     }
 
-    // shortcut: lit materials need the scene's lights, which aren't read yet; they draw unlit.
-    if let Some(lighting) = combos.get_mut("LIGHTING") {
-        *lighting = 0;
-    }
+    // Set by the engine: only flat scenes load, which lit materials view head-on.
+    combos.insert("SCENE_ORTHO".to_owned(), 1);
 
     let mut constants = Vec::new();
     for u in &uniforms {
@@ -1066,5 +1119,21 @@ mod tests {
             "{x} {y}"
         );
         assert!(world(hidden.as_object().unwrap(), &by_id, &props(&none), 0).is_none());
+    }
+
+    #[test]
+    fn point_lights() {
+        let parent = json!({"id": 1, "origin": "100 0 0"});
+        let lamp = json!({"light": "lpoint", "parent": 1, "origin": "10 20 250",
+            "color": "1 0.5 0", "intensity": 2, "radius": 0, "exponent": 1.5});
+        let by_id = HashMap::from([(1, parent.as_object().unwrap())]);
+        let none = json!({});
+        let l = light(lamp.as_object().unwrap(), "lpoint", &by_id, &props(&none))
+            .unwrap()
+            .unwrap();
+        assert_eq!(l.origin, [110., 20., 250.]);
+        assert_eq!(l.color, [2., 1., 0.]);
+        assert_eq!((l.radius, l.exponent), (1., 1.5));
+        assert!(light(lamp.as_object().unwrap(), "lspot", &by_id, &props(&none)).is_err());
     }
 }

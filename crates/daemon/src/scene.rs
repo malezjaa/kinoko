@@ -14,7 +14,7 @@ use std::time::Instant;
 use glow::HasContext;
 use kinoko_core::Scaling;
 use kinoko_core::scene::{Blend, Input, Layer, Light, Object, PREVIOUS, Particles, Pass, Scene};
-use kinoko_core::tex::Image;
+use kinoko_core::tex::{self, Image, Pixels};
 
 use crate::Result;
 use crate::player::Settings;
@@ -1098,29 +1098,59 @@ fn errors(log: &str) -> String {
     }
 }
 
-/// Uploads RGBA8 pixels, rows top to bottom, with mipmaps for downscaled layers.
+/// Uploads an image with mipmaps for downscaled layers: DXT blocks as they are, with their own
+/// mips, where the GPU samples them; anything else as RGBA8.
 unsafe fn texture(gl: &glow::Context, img: &Image) -> Result<Tex> {
+    let s3tc = gl
+        .supported_extensions()
+        .contains("GL_EXT_texture_compression_s3tc");
     unsafe {
         let tex = gl.create_texture()?;
         gl.bind_texture(glow::TEXTURE_2D, Some(tex));
         gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
-        gl.tex_image_2d(
-            glow::TEXTURE_2D,
-            0,
-            glow::RGBA8 as i32,
-            img.width as i32,
-            img.height as i32,
-            0,
-            glow::RGBA,
-            glow::UNSIGNED_BYTE,
-            glow::PixelUnpackData::Slice(Some(&img.rgba)),
-        );
-        gl.generate_mipmap(glow::TEXTURE_2D);
+        let param = |name, value: u32| gl.tex_parameter_i32(glow::TEXTURE_2D, name, value as i32);
+        match &img.pixels {
+            Pixels::Blocks(levels) if s3tc => {
+                let format = match img.format {
+                    tex::DXT1 => glow::COMPRESSED_RGBA_S3TC_DXT1_EXT,
+                    tex::DXT3 => glow::COMPRESSED_RGBA_S3TC_DXT3_EXT,
+                    _ => glow::COMPRESSED_RGBA_S3TC_DXT5_EXT,
+                };
+                for (k, data) in levels.iter().enumerate() {
+                    let [w, h] = [img.width, img.height].map(|v| (v >> k).max(1) as i32);
+                    let (k, size) = (k as i32, data.len() as i32);
+                    gl.compressed_tex_image_2d(
+                        glow::TEXTURE_2D,
+                        k,
+                        format as i32,
+                        w,
+                        h,
+                        0,
+                        size,
+                        data,
+                    );
+                }
+                param(glow::TEXTURE_MAX_LEVEL, levels.len() as u32 - 1);
+            }
+            _ => {
+                gl.tex_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    glow::RGBA8 as i32,
+                    img.width as i32,
+                    img.height as i32,
+                    0,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(&img.rgba())),
+                );
+                gl.generate_mipmap(glow::TEXTURE_2D);
+            }
+        }
         let wrap = match img.clamp {
             true => glow::CLAMP_TO_EDGE,
             false => glow::REPEAT,
         };
-        let param = |name, value: u32| gl.tex_parameter_i32(glow::TEXTURE_2D, name, value as i32);
         param(glow::TEXTURE_MIN_FILTER, glow::LINEAR_MIPMAP_LINEAR);
         param(glow::TEXTURE_MAG_FILTER, glow::LINEAR);
         param(glow::TEXTURE_WRAP_S, wrap);

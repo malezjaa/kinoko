@@ -582,19 +582,37 @@ fn effect(file: &str, instance: &Value, ctx: &mut Ctx) -> io::Result<Effect> {
     let known = |n: &str| n == PREVIOUS || buffers.iter().any(|(b, _)| b == n);
     let mut passes = Vec::new();
     for (i, p) in def["passes"].as_array().into_iter().flatten().enumerate() {
-        if p.get("command").is_some() {
-            return Err(invalid("copy commands are not supported yet"));
-        }
-        let material = p["material"]
-            .as_str()
-            .and_then(|m| ctx.files.json_in(m, dir))
-            .ok_or_else(|| invalid("material is missing"))?;
-        let binds: Vec<(u32, String)> = p["bind"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|b| Some((b["index"].as_u64()? as u32, b["name"].as_str()?.to_owned())))
-            .collect();
+        let (material, binds) = match p["command"].as_str() {
+            None => {
+                let material = p["material"]
+                    .as_str()
+                    .and_then(|m| ctx.files.json_in(m, dir))
+                    .ok_or_else(|| invalid("material is missing"))?;
+                let binds: Vec<(u32, String)> = p["bind"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|b| {
+                        Some((b["index"].as_u64()? as u32, b["name"].as_str()?.to_owned()))
+                    })
+                    .collect();
+                (material, binds)
+            }
+            // A copy draws its source into its target with WE's plain passthrough shader.
+            Some("copy") => {
+                let source = p["source"]
+                    .as_str()
+                    .ok_or_else(|| invalid("copy has no source"))?;
+                if p["target"].as_str().is_none() {
+                    return Err(invalid("copy has no target"));
+                }
+                let material = json!({"passes": [{"shader": "passthrough"}]});
+                (material, vec![(0, source.to_owned())])
+            }
+            Some(command) => {
+                return Err(invalid(&format!("{command} commands are not supported yet")));
+            }
+        };
         let scope = Scope {
             dir,
             binds: &binds,

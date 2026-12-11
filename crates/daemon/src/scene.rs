@@ -860,7 +860,41 @@ impl Frame<'_> {
                 }
                 gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(&vertices), glow::STREAM_DRAW);
                 self.uniforms(p, step, &mvp, mode);
+                let onto_screen = step.target.is_none();
+                if onto_screen {
+                    self.mipmap(run, step, area, true);
+                }
                 gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
+                if onto_screen {
+                    self.mipmap(run, step, area, false);
+                }
+            }
+        }
+    }
+
+    /// Turns mipmapping on or off for the step's inputs among the layer's buffers that `area`
+    /// shows smaller than they are, building the mips when turning it on: without them a 4K
+    /// layer drawn at 1080p aliases and shimmers. Off again, passes into buffers never sample
+    /// stale levels.
+    unsafe fn mipmap(&self, run: &Run, step: &Step, [_, _, w, h]: [i32; 4], on: bool) {
+        let gl = self.gl;
+        let filter = if on {
+            glow::LINEAR_MIPMAP_LINEAR
+        } else {
+            glow::LINEAR
+        };
+        for &(unit, t) in &step.textures {
+            let shrunk = t.size[0] > w as f32 || t.size[1] > h as f32;
+            if !shrunk || !run.buffers.iter().any(|b| b.tex.id == t.id) {
+                continue;
+            }
+            unsafe {
+                gl.active_texture(glow::TEXTURE0 + unit);
+                gl.bind_texture(glow::TEXTURE_2D, Some(t.id));
+                if on {
+                    gl.generate_mipmap(glow::TEXTURE_2D);
+                }
+                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, filter as i32);
             }
         }
     }

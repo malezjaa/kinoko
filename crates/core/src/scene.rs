@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 use crate::particle::{self, Overrides, Renderer};
 use crate::pkg::{Package, invalid};
 use crate::shader;
-use crate::tex::{self, Image};
+use crate::tex::{self, Image, Video};
 
 pub struct Scene {
     /// Size in scene units; layers are placed in this space, y up.
@@ -23,6 +23,8 @@ pub struct Scene {
     pub objects: Vec<Object>,
     /// Textures the passes sample, by name. Empty when loaded without decoding.
     pub images: HashMap<String, Image>,
+    /// Video textures, by name, likewise.
+    pub videos: HashMap<String, Video>,
     /// Layers and effects that were left out, and why.
     pub skipped: Vec<String>,
 }
@@ -101,6 +103,8 @@ pub enum Input {
     Buffer(String),
     /// The frame drawn so far (`_rt_FullFrameBuffer`), in screen space: v runs up.
     Frame,
+    /// A video in `Scene::videos`, at its current frame.
+    Video(String),
 }
 
 /// The buffer an effect reads its input from.
@@ -187,6 +191,7 @@ impl Scene {
             scene: [width, height],
             decode,
             images: HashMap::new(),
+            videos: HashMap::new(),
         };
         let mut out = Self {
             width,
@@ -194,6 +199,7 @@ impl Scene {
             clear: vec3(&props.floats(general.get("clearcolor"), &[0., 0., 0.])),
             objects: Vec::new(),
             images: HashMap::new(),
+            videos: HashMap::new(),
             skipped: Vec::new(),
         };
         for o in &objects {
@@ -221,6 +227,7 @@ impl Scene {
         }
         out.share_particles();
         out.images = ctx.images;
+        out.videos = ctx.videos;
         Ok(out)
     }
 }
@@ -255,6 +262,7 @@ struct Ctx<'a> {
     scene: [f32; 2],
     decode: bool,
     images: HashMap<String, Image>,
+    videos: HashMap<String, Video>,
 }
 
 /// Where a pass's material lives, and the buffers it may name.
@@ -328,10 +336,12 @@ fn layer(
         .textures
         .iter()
         .find_map(|(unit, t)| match t {
-            Input::Image(n) if *unit == 0 => ctx.images.get(n),
-            _ => None,
+            _ if *unit != 0 => None,
+            Input::Image(n) => ctx.images.get(n).map(|i| [i.width, i.height]),
+            Input::Video(n) => ctx.videos.get(n).map(|v| [v.width, v.height]),
+            Input::Buffer(_) | Input::Frame => None,
         })
-        .map_or([1., 1.], |i| [i.width as f32, i.height as f32]);
+        .map_or([1., 1.], |size| size.map(|v| v as f32));
     let [w, h] = match fullscreen {
         true => ctx.scene,
         false => vec2(&props.floats(o.get("size"), &natural)),
@@ -610,7 +620,9 @@ fn effect(file: &str, instance: &Value, ctx: &mut Ctx) -> io::Result<Effect> {
                 (material, vec![(0, source.to_owned())])
             }
             Some(command) => {
-                return Err(invalid(&format!("{command} commands are not supported yet")));
+                return Err(invalid(&format!(
+                    "{command} commands are not supported yet"
+                )));
             }
         };
         let scope = Scope {
@@ -631,7 +643,7 @@ fn effect(file: &str, instance: &Value, ctx: &mut Ctx) -> io::Result<Effect> {
         pass.target = p["target"].as_str().map(str::to_owned);
         let names = pass.textures.iter().filter_map(|(_, t)| match t {
             Input::Buffer(n) => Some(n),
-            Input::Image(_) | Input::Frame => None,
+            Input::Image(_) | Input::Frame | Input::Video(_) => None,
         });
         if let Some(n) = names.chain(&pass.target).find(|n| !known(n)) {
             return Err(invalid(&format!("needs render target {n}")));
@@ -801,11 +813,18 @@ impl Ctx<'_> {
             true => format!("{name} (sheet)"),
             false => name.to_owned(),
         };
+        if self.videos.contains_key(name) {
+            return Ok(Input::Video(name.to_owned()));
+        }
         if self.decode && !self.images.contains_key(&key) {
             let data = self
                 .files
                 .read_in(&format!("materials/{name}.tex"), scope.dir)
                 .ok_or_else(|| invalid(&format!("texture {name} is missing")))?;
+            if let Some(video) = tex::decode_video(&data)? {
+                self.videos.insert(name.to_owned(), video);
+                return Ok(Input::Video(name.to_owned()));
+            }
             let image = match scope.particles {
                 true => tex::decode_sheet(&data)?,
                 false => tex::decode(&data)?,

@@ -20,6 +20,14 @@ pub struct Image {
     pub format: u32,
 }
 
+/// A video texture: an MP4 file, played into the texture.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Video {
+    pub width: u32,
+    pub height: u32,
+    pub mp4: Vec<u8>,
+}
+
 /// A sprite sheet's frames: `count` cells of `size` pixels, left to right, then top to bottom.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Sheet {
@@ -46,6 +54,23 @@ struct Mip<'a> {
     height: u32,
     lz4_size: Option<usize>,
     bytes: &'a [u8],
+}
+
+/// The video in a video texture; `None` for other textures.
+pub fn decode_video(data: &[u8]) -> io::Result<Option<Video>> {
+    let t = parse(data)?;
+    if !t.video {
+        return Ok(None);
+    }
+    let mip = t
+        .images
+        .first()
+        .ok_or_else(|| invalid("video texture is empty"))?;
+    Ok(Some(Video {
+        width: t.size[0],
+        height: t.size[1],
+        mp4: mip.bytes.to_vec(),
+    }))
 }
 
 /// Decodes the first image (or, for sprite sheets, the first frame) at full resolution.
@@ -81,8 +106,22 @@ struct Frames {
     first: [f32; 4],
 }
 
-/// The image holding the first frame (all of it), and the frame table if it is a sprite sheet.
-fn read(data: &[u8]) -> io::Result<(Image, Option<Frames>)> {
+/// A texture file's header and the top mip of each of its images, still encoded.
+struct Texture<'a> {
+    format: u32,
+    flags: u32,
+    /// The image's size, without the padding to a power of two.
+    size: [u32; 2],
+    /// Each image's top mip is an MP4 file.
+    video: bool,
+    /// Each image's full-resolution mip.
+    images: Vec<Mip<'a>>,
+    frames: Option<Frames>,
+    /// The images hold PNG, JPEG, ... files rather than raw pixels.
+    encoded: bool,
+}
+
+fn parse(data: &[u8]) -> io::Result<Texture<'_>> {
     let mut r = Reader::new(data);
     if r.tag()? != "TEXV0005" || r.tag()? != "TEXI0001" {
         return Err(invalid("not a texture"));
@@ -102,9 +141,8 @@ fn read(data: &[u8]) -> io::Result<(Image, Option<Frames>)> {
     let image_count = r.u32()?;
     // -1 means raw pixels; anything else is an embedded PNG, JPEG, ...
     let encoded = version >= 3 && r.u32()? != u32::MAX;
-    if flags & FLAG_VIDEO != 0 || (version == 4 && r.u32()? == 1) {
-        return Err(invalid("video textures are not supported yet"));
-    }
+    let mp4 = version == 4 && r.u32()? == 1;
+    let video = mp4 || flags & FLAG_VIDEO != 0;
 
     let mut images = Vec::new();
     for _ in 0..image_count {
@@ -131,10 +169,35 @@ fn read(data: &[u8]) -> io::Result<(Image, Option<Frames>)> {
         }
     }
 
-    let frames = match flags & FLAG_GIF != 0 {
+    let frames = match flags & FLAG_GIF != 0 && !video {
         true => Some(frames(&mut r)?),
         false => None,
     };
+    Ok(Texture {
+        format,
+        flags,
+        size: [image_width, image_height],
+        video,
+        images,
+        frames,
+        encoded,
+    })
+}
+
+/// The image holding the first frame (all of it), and the frame table if it is a sprite sheet.
+fn read(data: &[u8]) -> io::Result<(Image, Option<Frames>)> {
+    let Texture {
+        format,
+        flags,
+        size: [image_width, image_height],
+        video,
+        images,
+        frames,
+        encoded,
+    } = parse(data)?;
+    if video {
+        return Err(invalid("texture is a video"));
+    }
     let mip = images
         .get(frames.as_ref().map_or(0, |f| f.image))
         .ok_or_else(|| invalid("texture has no such image"))?;
@@ -399,6 +462,17 @@ mod tests {
         block.extend_from_slice(&[red[0], red[1], blue[0], blue[1], 0, 0, 0, 0]);
         let img = decode(&tex(DXT5, 4, 4, &block)).unwrap();
         assert_eq!((img.rgba[3], img.rgba[7]), (0, 255));
+    }
+
+    #[test]
+    fn video_textures() {
+        let mut data = tex(RGBA8888, 2, 2, b"\0\0\0\x20ftypmp42");
+        data[22..26].copy_from_slice(&FLAG_VIDEO.to_le_bytes());
+        let video = decode_video(&data).unwrap().unwrap();
+        assert_eq!((video.width, video.height), (2, 2));
+        assert_eq!(&video.mp4[4..8], b"ftyp");
+        assert!(decode(&data).is_err());
+        assert!(decode_video(&tex(R8, 1, 1, &[0])).unwrap().is_none());
     }
 
     #[test]

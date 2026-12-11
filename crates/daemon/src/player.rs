@@ -30,12 +30,14 @@ pub struct Player {
 }
 
 impl Player {
-    /// Creates a player. The target's GL context must be current.
+    /// Creates a player. The target's GL context must be current. The Wayland display lets mpv
+    /// hand decoded frames to GL without copies; `wake` is pinged when a frame is ready, or
+    /// the owner polls [`Self::wants_frame`].
     pub fn new(
         file: &Path,
         settings: Settings,
-        wl_display: *mut c_void,
-        wake: Ping,
+        wl_display: Option<*mut c_void>,
+        wake: Option<Ping>,
     ) -> Result<Self> {
         let mpv = Mpv::with_initializer(|init| {
             for (k, v) in [
@@ -62,20 +64,23 @@ impl Player {
         })
         .map_err(|e| format!("mpv init: {e}"))?;
 
+        let mut params = vec![
+            RenderParam::ApiType(RenderParamApiType::OpenGl),
+            RenderParam::InitParams(OpenGLInitParams {
+                get_proc_address: gl::get_proc_address,
+                ctx: (),
+            }),
+        ];
+        params.extend(wl_display.map(|d| RenderParam::WaylandDisplay(d)));
         let render = mpv
-            .create_render_context([
-                RenderParam::ApiType(RenderParamApiType::OpenGl),
-                RenderParam::InitParams(OpenGLInitParams {
-                    get_proc_address: gl::get_proc_address,
-                    ctx: (),
-                }),
-                RenderParam::WaylandDisplay(wl_display),
-            ])
+            .create_render_context(params)
             .map_err(|e| format!("mpv render context: {e}"))?;
         // SAFETY: RenderContext only holds mpv's raw render handle, and the field order above
         // guarantees it is freed before `mpv`, so extending the borrow is sound.
         let mut render: RenderContext<'static> = unsafe { std::mem::transmute(render) };
-        render.set_update_callback(move || wake.ping());
+        if let Some(wake) = wake {
+            render.set_update_callback(move || wake.ping());
+        }
 
         let path = file.to_str().ok_or("non UTF-8 path")?;
         let player = Self {
@@ -139,6 +144,13 @@ impl Player {
         self.render.render::<()>(0, width, height, true)?;
         Ok(())
     }
+
+    /// Draws into a framebuffer object, top row first, as textures are uploaded.
+    pub fn render_into(&self, fbo: glow::NativeFramebuffer, width: i32, height: i32) -> Result<()> {
+        self.render
+            .render::<()>(fbo.0.get() as i32, width, height, false)?;
+        Ok(())
+    }
 }
 
 /// What draws a surface: mpv for videos and images, our own renderer for scenes.
@@ -158,7 +170,7 @@ impl Renderer {
     ) -> Result<Self> {
         Ok(match kind {
             Kind::Scene => Self::Scene(Box::new(ScenePlayer::new(file, settings)?)),
-            _ => Self::Mpv(Player::new(file, settings, wl_display, wake)?),
+            _ => Self::Mpv(Player::new(file, settings, Some(wl_display), Some(wake))?),
         })
     }
 

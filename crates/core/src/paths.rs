@@ -28,6 +28,11 @@ pub fn config_file() -> PathBuf {
     config_dir().join("config.toml")
 }
 
+/// Files that can be made again, such as videos unpacked from scenes.
+pub fn cache_dir() -> PathBuf {
+    xdg("XDG_CACHE_HOME", ".cache").join(APP)
+}
+
 /// Per-session files (lock, state). Falls back to /tmp when XDG_RUNTIME_DIR is unset.
 pub fn runtime_dir() -> PathBuf {
     let base = env::var_os("XDG_RUNTIME_DIR")

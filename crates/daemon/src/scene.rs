@@ -20,6 +20,7 @@ use crate::Result;
 use crate::player::Settings;
 
 mod particles;
+mod video;
 
 /// WE shaders mix `attribute`, `texture2D` and `gl_FragColor` with newer built-ins (`textureLod`,
 /// `inverse`): the compatibility profile has both.
@@ -181,6 +182,7 @@ pub struct ScenePlayer {
     quad: glow::Buffer,
     programs: Vec<Program>,
     textures: Vec<glow::Texture>,
+    videos: Vec<video::Video>,
     items: Vec<Item>,
     /// The copy of the frame `Blend::Mode` layers blend over, and its size.
     frame: Option<(glow::Texture, [i32; 2])>,
@@ -210,6 +212,7 @@ impl ScenePlayer {
             gl,
             programs: Vec::new(),
             textures: Vec::new(),
+            videos: Vec::new(),
             items: Vec::new(),
             frame: None,
             width: scene.width,
@@ -221,7 +224,18 @@ impl ScenePlayer {
             file: file.to_path_buf(),
             settings,
         };
+        // Textures by name: video buffers made up front, images uploaded on first use.
         let mut images = HashMap::new();
+        for (name, v) in &scene.videos {
+            match unsafe { video::Video::new(&player.gl, v, &player.settings) } {
+                Ok(video) => {
+                    images.insert(name.clone(), video.tex());
+                    player.videos.push(video);
+                }
+                Err(e) => eprintln!("{}: video {name}: {e}", file.display()),
+            }
+        }
+        player.animated = !player.videos.is_empty();
         let mut cache = HashMap::new();
         for object in std::mem::take(&mut scene.objects) {
             let item = match object {
@@ -250,6 +264,11 @@ impl ScenePlayer {
     }
 
     pub fn update(&mut self, settings: Settings) {
+        for v in &mut self.videos {
+            if let Err(e) = v.update(&settings) {
+                eprintln!("{}: video: {e}", self.file.display());
+            }
+        }
         self.settings = settings;
     }
 
@@ -297,7 +316,11 @@ impl ScenePlayer {
         }
         // A layer over the frame only matters through its effects; its material alone fills the
         // screen with what's under it.
-        let compose = layer.material.textures.iter().any(|(_, t)| *t == Input::Frame);
+        let compose = layer
+            .material
+            .textures
+            .iter()
+            .any(|(_, t)| *t == Input::Frame);
         if compose && effects.is_empty() {
             return None;
         }
@@ -432,6 +455,7 @@ impl ScenePlayer {
                     .iter()
                     .find(|(b, _)| b == n)
                     .map(|(_, i)| buffers[*i].tex),
+                Input::Video(n) => uploaded.get(n).copied(),
                 Input::Image(n) => match uploaded.get(n) {
                     Some(t) => Some(*t),
                     None => images.get(n).and_then(|img| {
@@ -558,6 +582,15 @@ impl ScenePlayer {
     }
 
     fn draw(&mut self, width: i32, height: i32, dt: f32) {
+        for v in &mut self.videos {
+            if let Err(e) = v.refresh() {
+                eprintln!("{}: video: {e}", self.file.display());
+            }
+        }
+        if !self.videos.is_empty() {
+            // mpv leaves its own vertex array bound.
+            unsafe { self.gl.bind_vertex_array(None) };
+        }
         let (w, h) = (width as f32, height as f32);
         let (sw, sh) = (self.width, self.height);
         // Fill and Fit keep the scene's aspect ratio: one scale for both axes.
@@ -868,6 +901,14 @@ pub fn snapshot(file: &Path, out: &Path, time: f32, [w, h]: [i32; 2]) -> Result<
         }
     }
     eprintln!("snapshot: {layers} layers, {effects} effects built, {systems} particle systems");
+    // Videos decode in the background: wait for their first frames.
+    let start = Instant::now();
+    while player.videos.iter().any(|v| !v.ready()) && start.elapsed().as_secs() < 10 {
+        for v in &mut player.videos {
+            v.refresh()?;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
     player.advance(time);
     player.draw(w, h, 0.);
     let mut rgba = vec![0u8; (w * h * 4) as usize];
@@ -920,6 +961,9 @@ impl Drop for ScenePlayer {
         unsafe {
             for t in &self.textures {
                 gl.delete_texture(*t);
+            }
+            for v in &self.videos {
+                v.delete(gl);
             }
             for item in &self.items {
                 match item {

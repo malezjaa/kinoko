@@ -109,13 +109,9 @@ impl Simulation {
         self.children.push(child);
     }
 
-    /// Runs the prewarm (`starttime`), children included.
+    /// Runs the prewarm (`starttime`, in scene seconds), children included.
     pub fn start(&mut self) {
-        let mut left = self.def.prewarm;
-        while left > 0. {
-            self.step(left.min(STEP), None);
-            left -= STEP;
-        }
+        self.advance(self.def.prewarm);
     }
 
     /// Most particles alive at once.
@@ -132,8 +128,10 @@ impl Simulation {
         Box::new(std::iter::once(self).chain(self.children.iter().flat_map(|c| c.tree())))
     }
 
-    /// Advances by `dt` seconds, in steps no longer than a 30 fps frame.
-    pub fn advance(&mut self, mut dt: f32) {
+    /// Advances by `dt` seconds of the scene's time, in steps no longer than a 30 fps frame of
+    /// the system's own clock. Children step with their parent.
+    pub fn advance(&mut self, dt: f32) {
+        let mut dt = dt * self.overrides.rate.max(0.);
         while dt > 0. {
             self.step(dt.min(STEP), None);
             dt -= STEP;
@@ -175,7 +173,7 @@ impl Simulation {
                 count += e.burst as usize;
             }
             if e.duration == 0. || self.time <= e.duration {
-                self.owed[i] += e.rate * self.overrides.rate * dt;
+                self.owed[i] += e.rate * dt;
                 count += self.owed[i] as usize;
                 self.owed[i] = self.owed[i].fract();
             }
@@ -208,7 +206,7 @@ impl Simulation {
                         continue;
                     }
                     // Each parent particle carries the emitter, at its rate.
-                    let rate = self.def.emitters[i].rate * self.overrides.rate;
+                    let rate = self.def.emitters[i].rate;
                     self.owed[i] += rate * dt * events.alive.len() as f32 * self.probability;
                     for _ in 0..self.owed[i] as usize {
                         let (id, at) = events.alive[self.rng.next() as usize % events.alive.len()];

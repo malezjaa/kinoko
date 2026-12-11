@@ -112,6 +112,7 @@ pub struct ControlPoint {
 /// A scene object's changes to its system: multipliers, and control points it moves.
 #[derive(Debug, Clone, Copy)]
 pub struct Overrides {
+    /// Scales the system's clock: how fast its particles move, age, animate and are emitted.
     pub rate: f32,
     pub lifetime: f32,
     pub size: f32,
@@ -302,6 +303,33 @@ mod tests {
             (19..=21).contains(&s.particles().len()),
             "{}",
             s.particles().len()
+        );
+    }
+
+    #[test]
+    fn rate_slows_the_clock() {
+        let def = Definition::parse(&json!({
+            "emitter": [{"name": "sphererandom", "instantaneous": 1, "rate": 0, "distancemax": 0}],
+            "initializer": [
+                {"name": "lifetimerandom", "min": 2, "max": 2},
+                {"name": "velocityrandom", "min": "10 0 0", "max": "10 0 0"},
+            ],
+            "operator": [{"name": "movement"}],
+        }));
+        let half = Overrides {
+            rate: 0.5,
+            ..Overrides::default()
+        };
+        let mut s = Simulation::new(def, half, 10, 1);
+        // Three seconds at half speed: 1.5 s on its clock (less the step it was born in), and
+        // still alive.
+        s.advance(3.);
+        let p = &s.particles()[0];
+        assert!((p.age - (1.5 - STEP)).abs() < 1e-3, "{}", p.age);
+        assert!(
+            (p.position[0] - p.age * 10.).abs() < 0.5,
+            "{}",
+            p.position[0]
         );
     }
 

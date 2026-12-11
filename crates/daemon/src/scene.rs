@@ -873,9 +873,10 @@ impl Frame<'_> {
     }
 
     /// Turns mipmapping on or off for the step's inputs among the layer's buffers that `area`
-    /// shows smaller than they are, building the mips when turning it on: without them a 4K
-    /// layer drawn at 1080p aliases and shimmers. Off again, passes into buffers never sample
-    /// stale levels.
+    /// shows over twice smaller than they are, building the mips when turning it on. Up to 2x,
+    /// bilinear level 0 already averages every texel and stays sharp (4K scenes at 1080p);
+    /// past it, a layer aliases and shimmers without mips. Off again, passes into buffers never
+    /// sample stale levels.
     unsafe fn mipmap(&self, run: &Run, step: &Step, [_, _, w, h]: [i32; 4], on: bool) {
         let gl = self.gl;
         let filter = if on {
@@ -884,7 +885,7 @@ impl Frame<'_> {
             glow::LINEAR
         };
         for &(unit, t) in &step.textures {
-            let shrunk = t.size[0] > w as f32 || t.size[1] > h as f32;
+            let shrunk = t.size[0] > 2. * w as f32 || t.size[1] > 2. * h as f32;
             if !shrunk || !run.buffers.iter().any(|b| b.tex.id == t.id) {
                 continue;
             }
@@ -893,6 +894,8 @@ impl Frame<'_> {
                 gl.bind_texture(glow::TEXTURE_2D, Some(t.id));
                 if on {
                     gl.generate_mipmap(glow::TEXTURE_2D);
+                    // Level 0 up to 2x, level 1 at 4x: trilinear's own choice blurs a 2x shrink.
+                    gl.tex_parameter_f32(glow::TEXTURE_2D, glow::TEXTURE_LOD_BIAS, -1.);
                 }
                 gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, filter as i32);
             }

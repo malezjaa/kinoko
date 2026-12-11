@@ -13,8 +13,12 @@ use std::time::Instant;
 
 use glow::HasContext;
 use kinoko_core::Scaling;
-use kinoko_core::scene::{Blend, Input, Layer, Light, Object, PREVIOUS, Particles, Pass, Scene};
+use kinoko_core::scene::{
+    self, Blend, Input, Layer, Light, Node, Object, PREVIOUS, Particles, Pass, Scene,
+};
+use kinoko_core::script::Scripts;
 use kinoko_core::tex::{self, Image, Pixels};
+use kinoko_core::text;
 
 use crate::Result;
 use crate::player::Settings;
@@ -155,14 +159,50 @@ struct Step {
     frame: Option<u32>,
     /// Index into the layer's buffers; `None` draws onto the screen.
     target: Option<usize>,
+    /// The effect (by its place in the scene file) and pass it draws; `None` for materials.
+    effect: Option<(usize, usize)>,
+    /// Material keys, with the constant each sets.
+    keys: Vec<(String, usize)>,
 }
 
 struct Run {
     corners: [[f32; 2]; 4],
     blend: Blend,
     buffers: Vec<Buffer>,
+    /// How many times smaller than the layer each buffer is.
+    scales: Vec<f32>,
     steps: Vec<Step>,
+    /// The scene node scripts change it through.
+    node: usize,
+    /// The corners in object space, which the node places; `None` for layers covering the scene.
+    quad: Option<[[f32; 2]; 4]>,
+    hidden: bool,
+    /// Where the material takes the object's colour and alpha.
+    tint: Vec<(glow::UniformLocation, Tint)>,
+    /// Colour, brightness and alpha, once scripts may have changed them.
+    tinted: Option<([f32; 3], f32, f32)>,
+    /// A text layer's string and layout as last rasterized.
+    text: Option<(String, text::Style)>,
+    /// A layer whose effects scripts show and hide, with which of them it was built with.
+    source: Option<(Box<Layer>, Vec<bool>)>,
 }
+
+/// Engine uniforms that carry an object's colour and alpha into its material.
+#[derive(Clone, Copy)]
+enum Tint {
+    /// Colour times brightness, and alpha.
+    Color4,
+    Color,
+    Alpha,
+}
+
+const TINTS: [(&str, Tint); 5] = [
+    ("g_Color4", Tint::Color4),
+    ("g_Color", Tint::Color),
+    ("g_Alpha", Tint::Alpha),
+    ("g_UserAlpha", Tint::Alpha),
+    ("g_TintAlpha", Tint::Alpha),
+];
 
 impl Run {
     /// True when it draws over a copy of the frame.
@@ -198,6 +238,10 @@ pub struct ScenePlayer {
     last: Instant,
     file: PathBuf,
     settings: Settings,
+    scripts: Scripts,
+    /// Textures by name, and programs by source, for building layers again.
+    uploaded: HashMap<String, Tex>,
+    cache: HashMap<(String, String), usize>,
 }
 
 impl ScenePlayer {
@@ -229,6 +273,9 @@ impl ScenePlayer {
             last: Instant::now(),
             file: file.to_path_buf(),
             settings,
+            scripts: Scripts::default(),
+            uploaded: HashMap::new(),
+            cache: HashMap::new(),
         };
         // Textures by name: video buffers made up front, images uploaded on first use.
         let mut images = HashMap::new();
@@ -245,9 +292,30 @@ impl ScenePlayer {
         let mut cache = HashMap::new();
         for object in std::mem::take(&mut scene.objects) {
             let item = match object {
-                Object::Layer(layer) => player
-                    .build(&layer, &scene.images, &mut images, &mut cache)
-                    .map(Item::Layer),
+                Object::Layer(mut layer) => {
+                    let toggled = scene.scripts.iter().any(|b| {
+                        b.node == layer.node
+                            && b.property.starts_with("effect:")
+                            && b.property.ends_with(":visible")
+                    });
+                    // Hidden effects scripts can't show are left out; ones they can are built
+                    // now, so their programs and textures are ready when shown.
+                    if !toggled {
+                        let shown = &scene.nodes[layer.node].effects;
+                        layer
+                            .effects
+                            .retain(|e| shown.get(e.index).copied().unwrap_or(true));
+                    }
+                    let run =
+                        player.build(&layer, &scene.nodes, &scene.images, &mut images, &mut cache);
+                    run.map(|mut run| {
+                        if toggled {
+                            let all = vec![true; layer.effects.len()];
+                            run.source = Some((Box::new(layer), all));
+                        }
+                        Item::Layer(run)
+                    })
+                }
                 Object::Particles(system) => player
                     .particles(system, &scene.images, &mut images, &mut cache)
                     .map(Item::Particles),
@@ -262,6 +330,12 @@ impl ScenePlayer {
         if player.items.is_empty() {
             return Err("nothing in this scene compiled".into());
         }
+        player.uploaded = images;
+        player.cache = cache;
+        // After building, which takes the nodes as the scene left them: scripts' `init` runs here.
+        player.scripts = Scripts::from_scene(&mut scene);
+        player.animated |= player.scripts.running();
+        player.follow_scripts();
         Ok(player)
     }
 
@@ -288,6 +362,7 @@ impl ScenePlayer {
     fn build(
         &mut self,
         layer: &Layer,
+        nodes: &[Node],
         images: &HashMap<String, Image>,
         uploaded: &mut HashMap<String, Tex>,
         cache: &mut HashMap<(String, String), usize>,
@@ -331,11 +406,28 @@ impl ScenePlayer {
             return None;
         }
 
+        let id = self.programs[material].id;
+        let tint = TINTS
+            .iter()
+            .filter_map(|(name, t)| Some((unsafe { self.gl.get_uniform_location(id, name) }?, *t)))
+            .collect();
+        let node = &nodes[layer.node];
         let mut run = Run {
             corners: layer.corners,
             blend: layer.blend,
             buffers: Vec::new(),
+            scales: Vec::new(),
             steps: Vec::new(),
+            node: layer.node,
+            quad: layer.quad,
+            hidden: false,
+            tint,
+            tinted: None,
+            text: node
+                .text
+                .as_ref()
+                .map(|t| (t.string.clone(), t.style(node.size))),
+            source: None,
         };
         // Named buffers, by name and downscale; the two chain buffers come first.
         let mut names: Vec<(String, f32)> = Vec::new();
@@ -348,6 +440,7 @@ impl ScenePlayer {
                 Ok(b) => {
                     names.push((name.to_owned(), scale));
                     run.buffers.push(b);
+                    run.scales.push(scale);
                     Some(run.buffers.len() - 1)
                 }
                 Err(e) => {
@@ -393,7 +486,11 @@ impl ScenePlayer {
                     None => Some(chain[out]),
                 };
                 let step = self.step(program, pass, &named, images, uploaded, &run.buffers);
-                run.steps.push(Step { target, ..step });
+                run.steps.push(Step {
+                    target,
+                    effect: Some((effect.index, j)),
+                    ..step
+                });
             }
             current = out;
         }
@@ -482,6 +579,8 @@ impl ScenePlayer {
             textures,
             frame,
             target: None,
+            effect: None,
+            keys: pass.keys.clone(),
         }
     }
 
@@ -609,9 +708,124 @@ impl ScenePlayer {
 
     fn advance(&mut self, dt: f32) {
         self.time += dt;
+        if self.scripts.running() {
+            self.scripts.update(dt);
+            self.follow_scripts();
+        }
         for item in &mut self.items {
             if let Item::Particles(system) = item {
                 system.advance(dt);
+            }
+        }
+    }
+
+    /// Builds again the layers whose effects scripts showed or hid, with the effects now shown.
+    fn reshow_effects(&mut self) {
+        let mut changed = Vec::new();
+        {
+            let nodes = self.scripts.nodes();
+            for (i, item) in self.items.iter().enumerate() {
+                if let Item::Layer(run) = item
+                    && let Some((layer, built)) = &run.source
+                {
+                    let shown = &nodes[run.node].effects;
+                    let now: Vec<bool> = layer
+                        .effects
+                        .iter()
+                        .map(|e| shown.get(e.index).copied().unwrap_or(true))
+                        .collect();
+                    if now != *built {
+                        changed.push((i, now));
+                    }
+                }
+            }
+        }
+        if changed.is_empty() {
+            return;
+        }
+        let nodes = self.scripts.nodes().clone();
+        let mut uploaded = std::mem::take(&mut self.uploaded);
+        let mut cache = std::mem::take(&mut self.cache);
+        for (i, shown) in changed {
+            let Item::Layer(run) = &mut self.items[i] else {
+                continue;
+            };
+            let (layer, _) = run.source.take().expect("only layers with a source change");
+            let mut filtered = (*layer).clone();
+            let mut keep = shown.iter();
+            filtered.effects.retain(|_| *keep.next().unwrap_or(&true));
+            let built = self.build(
+                &filtered,
+                &nodes,
+                &HashMap::new(),
+                &mut uploaded,
+                &mut cache,
+            );
+            let Item::Layer(run) = &mut self.items[i] else {
+                unreachable!()
+            };
+            unsafe { free(&self.gl, run) };
+            match built {
+                Some(mut new) => {
+                    // Rasterized again, sized to the new buffers, on the next follow.
+                    new.text = None;
+                    *run = new;
+                }
+                // A layer over the frame with no effects left draws nothing.
+                None => run.steps.clear(),
+            }
+            run.source = Some((layer, shown));
+        }
+        self.uploaded = uploaded;
+        self.cache = cache;
+    }
+
+    /// Brings what's drawn in line with the scene nodes scripts change: where layers and
+    /// systems are, whether they show, their colour and alpha, and texts.
+    fn follow_scripts(&mut self) {
+        for line in self.scripts.log() {
+            eprintln!("{}: script: {line}", self.file.display());
+        }
+        if !self.scripts.active() {
+            return;
+        }
+        self.reshow_effects();
+        let nodes = self.scripts.nodes();
+        for item in &mut self.items {
+            match item {
+                Item::Layer(run) => {
+                    run.hidden = !scene::shown(&nodes, run.node);
+                    if run.hidden {
+                        continue;
+                    }
+                    let n = &nodes[run.node];
+                    if let Some(t) = &n.text {
+                        let file = self.file.display();
+                        unsafe { retext(&self.gl, run, t, n.size) }
+                            .unwrap_or_else(|e| eprintln!("{file}: text: {e}"));
+                    }
+                    if let Some(q) = run.quad {
+                        let world = scene::world(&nodes, run.node);
+                        run.corners = q.map(|p| world.apply(p));
+                    }
+                    run.tinted = Some((n.color, n.brightness, n.alpha));
+                    for c in &n.constants {
+                        let steps = run.steps.iter_mut();
+                        for step in steps.filter(|s| s.effect == Some((c.effect, c.pass))) {
+                            let Some(&(_, i)) = step.keys.iter().find(|(k, _)| *k == c.key) else {
+                                continue;
+                            };
+                            let v = &mut step.constants[i].1;
+                            for (old, new) in v.iter_mut().zip(&c.value) {
+                                *old = *new;
+                            }
+                        }
+                    }
+                }
+                Item::Particles(system) => {
+                    system.hidden = !scene::shown(&nodes, system.node);
+                    system.place(scene::world(&nodes, system.node).0);
+                }
             }
         }
     }
@@ -817,6 +1031,9 @@ impl Frame<'_> {
         let gl = self.gl;
         // Corners are top-left, top-right, bottom-left, bottom-right: a triangle strip.
         let uvs = [[0., 0.], [1., 0.], [0., 1.], [1., 1.]];
+        if run.hidden {
+            return;
+        }
         let area = self.area(&run.corners);
         unsafe {
             let reads = run.steps.iter().any(|s| s.frame.is_some());
@@ -860,6 +1077,20 @@ impl Frame<'_> {
                 }
                 gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes(&vertices), glow::STREAM_DRAW);
                 self.uniforms(p, step, &mvp, mode);
+                if k == 0
+                    && let Some(([r, g, b], brightness, alpha)) = run.tinted
+                {
+                    for (loc, t) in &run.tint {
+                        match t {
+                            Tint::Color4 => {
+                                let [r, g, b] = [r, g, b].map(|c| c * brightness);
+                                gl.uniform_4_f32(Some(loc), r, g, b, alpha);
+                            }
+                            Tint::Color => gl.uniform_3_f32(Some(loc), r, g, b),
+                            Tint::Alpha => gl.uniform_1_f32(Some(loc), alpha),
+                        }
+                    }
+                }
                 let onto_screen = step.target.is_none();
                 if onto_screen {
                     self.mipmap(run, step, area, true);
@@ -981,7 +1212,13 @@ pub fn snapshot(file: &Path, out: &Path, time: f32, [w, h]: [i32; 2]) -> Result<
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
-    player.advance(time);
+    // Frame by frame, as playing does, so scripts see each frame.
+    let (frames, start) = ((time * 30.).ceil().max(1.) as u32, Instant::now());
+    for _ in 0..frames {
+        player.advance(time / frames as f32);
+    }
+    let per_frame = start.elapsed().as_secs_f64() * 1000. / frames as f64;
+    eprintln!("snapshot: {per_frame:.2} ms per frame to advance");
     player.draw(w, h, 0.);
     let mut rgba = vec![0u8; (w * h * 4) as usize];
     unsafe {
@@ -1037,14 +1274,9 @@ impl Drop for ScenePlayer {
             for v in &self.videos {
                 v.delete(gl);
             }
-            for item in &self.items {
+            for item in &mut self.items {
                 match item {
-                    Item::Layer(run) => {
-                        for b in &run.buffers {
-                            gl.delete_framebuffer(b.fbo);
-                            gl.delete_texture(b.tex.id);
-                        }
-                    }
+                    Item::Layer(run) => free(gl, run),
                     Item::Particles(system) => system.delete(gl),
                 }
             }
@@ -1200,6 +1432,84 @@ unsafe fn frame(
 }
 
 /// An RGBA8 render target.
+/// Deletes a layer's buffers.
+unsafe fn free(gl: &glow::Context, run: &mut Run) {
+    for b in run.buffers.drain(..) {
+        unsafe {
+            gl.delete_framebuffer(b.fbo);
+            gl.delete_texture(b.tex.id);
+        }
+    }
+    run.scales.clear();
+}
+
+/// Rasterizes a text layer again when its string or layout changed: its texture, its quad, and
+/// its buffers follow the new size.
+unsafe fn retext(gl: &glow::Context, run: &mut Run, t: &scene::Text, size: [f32; 2]) -> Result<()> {
+    let style = t.style(size);
+    if run
+        .text
+        .as_ref()
+        .is_some_and(|(s, st)| *s == t.string && *st == style)
+    {
+        return Ok(());
+    }
+    let raster = text::raster(&t.font, &t.string, &style);
+    run.text = Some((t.string.clone(), style));
+    run.quad = Some(scene::quad(raster.size, raster.centre));
+    let image = raster.image;
+    let Some(id) = run.steps[0]
+        .textures
+        .iter()
+        .find(|(unit, _)| *unit == 0)
+        .map(|(_, t)| t.id)
+    else {
+        return Err("text layer has no texture".into());
+    };
+    let mut resized = vec![(id, [image.width as f32, image.height as f32])];
+    unsafe {
+        gl.bind_texture(glow::TEXTURE_2D, Some(id));
+        gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+        gl.tex_image_2d(
+            glow::TEXTURE_2D,
+            0,
+            glow::RGBA8 as i32,
+            image.width as i32,
+            image.height as i32,
+            0,
+            glow::RGBA,
+            glow::UNSIGNED_BYTE,
+            glow::PixelUnpackData::Slice(Some(&image.rgba())),
+        );
+        gl.generate_mipmap(glow::TEXTURE_2D);
+        for (b, scale) in run.buffers.iter_mut().zip(&run.scales) {
+            let [w, h] = [image.width, image.height].map(|v| ((v as f32 / scale) as i32).max(1));
+            gl.bind_texture(glow::TEXTURE_2D, Some(b.tex.id));
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA8 as i32,
+                w,
+                h,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(None),
+            );
+            b.tex.size = [w as f32, h as f32];
+            resized.push((b.tex.id, b.tex.size));
+        }
+    }
+    for step in &mut run.steps {
+        for (_, tex) in &mut step.textures {
+            if let Some((_, size)) = resized.iter().find(|(id, _)| *id == tex.id) {
+                tex.size = *size;
+            }
+        }
+    }
+    Ok(())
+}
+
 unsafe fn buffer(gl: &glow::Context, [w, h]: [i32; 2]) -> Result<Buffer> {
     unsafe {
         let tex = gl.create_texture()?;

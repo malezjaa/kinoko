@@ -4,6 +4,7 @@ pub mod paths;
 pub mod pkg;
 pub mod project;
 pub mod scene;
+pub mod script;
 pub mod shader;
 pub mod state;
 pub mod steam;

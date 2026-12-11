@@ -95,8 +95,14 @@ pub fn raster(font: &FontVec, text: &str, style: &Style) -> Raster {
     let block = lines.len() as f32 * advance;
     let natural = lines.iter().map(|l| width(l)).fold(0., f32::max);
     let pad = style.padding.max(0.) * ps;
-    let w = (style.size[0] * ps).max(natural + 2. * pad).ceil().clamp(1., MAX_SIDE);
-    let h = (style.size[1] * ps).max(block + 2. * pad).ceil().clamp(1., MAX_SIDE);
+    let w = (style.size[0] * ps)
+        .max(natural + 2. * pad)
+        .ceil()
+        .clamp(1., MAX_SIDE);
+    let h = (style.size[1] * ps)
+        .max(block + 2. * pad)
+        .ceil()
+        .clamp(1., MAX_SIDE);
     let top = match style.align[1] {
         Align::Start => pad,
         Align::End => h - pad - block,
@@ -198,10 +204,18 @@ mod tests {
         assert!(r.size[0] > 100. && r.size[1] >= 50., "{:?}", r.size);
         assert_eq!(r.centre, [0., 0.]);
         assert_eq!(r.image.width as f32, r.size[0] * 2.);
-        let Pixels::Rgba(px) = &r.image.pixels else { panic!() };
-        assert!(px.chunks(4).any(|p| p[0] == 255), "some glyph pixel is fully covered");
+        let Pixels::Rgba(px) = &r.image.pixels else {
+            panic!()
+        };
+        assert!(
+            px.chunks(4).any(|p| p[0] == 255),
+            "some glyph pixel is fully covered"
+        );
 
-        let left_top = Style { align: [Align::Start; 2], ..style() };
+        let left_top = Style {
+            align: [Align::Start; 2],
+            ..style()
+        };
         let r = raster(&f, "12:34", &left_top);
         assert_eq!(r.centre, [r.size[0] / 2. - 32., -(r.size[1] / 2. - 32.)]);
     }
@@ -210,9 +224,15 @@ mod tests {
     fn wraps_and_limits_rows() {
         let Some(f) = noto() else { return };
         let one = raster(&f, "a b c", &style()).size[1];
-        let wrapped = Style { max_width: Some(10.), ..style() };
+        let wrapped = Style {
+            max_width: Some(10.),
+            ..style()
+        };
         let three = raster(&f, "a b c", &wrapped).size[1];
-        let limited = Style { max_rows: Some(2), ..wrapped.clone() };
+        let limited = Style {
+            max_rows: Some(2),
+            ..wrapped.clone()
+        };
         let two = raster(&f, "a b c", &limited).size[1];
         assert!(one < two && two < three, "{one} {two} {three}");
         assert_eq!(raster(&f, "a\nb\nc", &style()).size[1], three);

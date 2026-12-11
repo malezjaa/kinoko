@@ -6,6 +6,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
 
@@ -29,8 +30,135 @@ pub struct Scene {
     /// What lights lit materials: a colour everywhere, and point lights.
     pub ambient: [f32; 3],
     pub lights: Vec<Light>,
+    /// Every object's changeable state, in the scene's order; drawn objects point into it.
+    pub nodes: Vec<Node>,
+    /// Scripts on object properties. Empty when WE's script classes are missing.
+    pub scripts: Vec<Binding>,
+    /// What scripts run on: WE's `baseclasses.js`, and its modules by import name.
+    pub script_library: Option<(String, Vec<(String, String)>)>,
+    /// The project's user properties, as `project.json` has them.
+    pub user_properties: Value,
     /// Layers and effects that were left out, and why.
     pub skipped: Vec<String>,
+}
+
+/// What scripts may change about an object, and drawing follows each frame.
+#[derive(Clone)]
+pub struct Node {
+    pub id: i64,
+    pub name: String,
+    pub parent: Option<usize>,
+    pub origin: [f32; 3],
+    pub scale: [f32; 3],
+    /// Radians.
+    pub angles: [f32; 3],
+    pub visible: bool,
+    pub alpha: f32,
+    pub color: [f32; 3],
+    pub brightness: f32,
+    /// Its size in layer units, as the scene gives it.
+    pub size: [f32; 2],
+    pub text: Option<Text>,
+    /// Whether each of its effects shows, in the scene file's order.
+    pub effects: Vec<bool>,
+    /// Effect constants scripts drive: effect, pass, material key, and value.
+    pub constants: Vec<Constant>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Constant {
+    pub effect: usize,
+    pub pass: usize,
+    pub key: String,
+    pub value: Vec<f32>,
+}
+
+/// A text layer's string and how it is laid out.
+#[derive(Clone)]
+pub struct Text {
+    pub string: String,
+    pub font: Arc<ab_glyph::FontVec>,
+    pub pointsize: f32,
+    pub padding: f32,
+    pub align: [text::Align; 2],
+    pub max_width: f32,
+    pub limit_width: bool,
+    pub max_rows: f32,
+    pub limit_rows: bool,
+}
+
+impl Text {
+    pub fn style(&self, size: [f32; 2]) -> text::Style {
+        text::Style {
+            pointsize: self.pointsize,
+            padding: self.padding,
+            size,
+            align: self.align,
+            max_width: (self.limit_width && self.max_width > 0.).then_some(self.max_width),
+            max_rows: self.limit_rows.then_some(self.max_rows.max(1.) as usize),
+        }
+    }
+}
+
+/// A script on one of an object's properties.
+pub struct Binding {
+    pub node: usize,
+    /// The property's name, as `thisLayer` spells it.
+    pub property: String,
+    pub source: String,
+    /// The values the scene sets for the script's own properties, by name.
+    pub properties: Map<String, Value>,
+}
+
+/// Object properties that scripts drive (besides effects' visibility and constants). Others
+/// (sound volume, particle rates) keep their authored value.
+const SCRIPTED: [&str; 9] = [
+    "text",
+    "visible",
+    "scale",
+    "origin",
+    "alpha",
+    "color",
+    "angles",
+    "pointsize",
+    "maxwidth",
+];
+
+/// Where a node is in the scene, through its parents.
+pub fn world(nodes: &[Node], node: usize) -> Affine {
+    let mut out = Affine::IDENTITY;
+    let mut at = Some(node);
+    for _ in 0..32 {
+        let Some(i) = at else { break };
+        let n = &nodes[i];
+        out = Affine::new(
+            [n.origin[0], n.origin[1]],
+            [n.scale[0], n.scale[1]],
+            n.angles[2],
+        )
+        .then(out);
+        at = n.parent;
+    }
+    out
+}
+
+/// True when the node and all its parents are visible.
+pub fn shown(nodes: &[Node], node: usize) -> bool {
+    let mut at = Some(node);
+    for _ in 0..32 {
+        let Some(i) = at else { return true };
+        if !nodes[i].visible {
+            return false;
+        }
+        at = nodes[i].parent;
+    }
+    false
+}
+
+/// A quad of `size` around `centre`, in object space: top-left, top-right, bottom-left,
+/// bottom-right.
+pub fn quad([w, h]: [f32; 2], [cx, cy]: [f32; 2]) -> [[f32; 2]; 4] {
+    [[-w, h], [w, h], [-w, -h], [w, -h]].map(|[x, y]| [x / 2. + cx, y / 2. + cy])
 }
 
 pub enum Object {
@@ -38,12 +166,17 @@ pub enum Object {
     Particles(Particles),
 }
 
+#[derive(Clone)]
 pub struct Layer {
     pub name: String,
+    pub node: usize,
     /// A plain colour, usually a canvas for its effects.
     pub solid: bool,
     /// Top-left, top-right, bottom-left, bottom-right, in scene units.
     pub corners: [[f32; 2]; 4],
+    /// The corners in object space, which its node's transform places; `None` for layers that
+    /// cover the scene.
+    pub quad: Option<[[f32; 2]; 4]>,
     pub blend: Blend,
     /// Pixel size of the buffers its effects run in.
     pub size: [u32; 2],
@@ -55,6 +188,7 @@ pub struct Layer {
 
 pub struct Particles {
     pub name: String,
+    pub node: usize,
     /// System space to scene space: x' = a x + c y + e, y' = b x + d y + f, as [a b c d e f].
     pub transform: [f32; 6],
     /// Scales system z; only perspective systems use it.
@@ -94,8 +228,11 @@ pub struct Child {
 /// The texture unit refracting particles read the frame from.
 const REFRACT_UNIT: u32 = 3;
 
+#[derive(Clone)]
 pub struct Effect {
     pub name: String,
+    /// Its place among the object's effects in the scene file, which scripts name it by.
+    pub index: usize,
     /// Buffers the passes render into besides the output: name, and how many times smaller
     /// than the layer.
     pub buffers: Vec<(String, f32)>,
@@ -103,12 +240,15 @@ pub struct Effect {
 }
 
 /// One draw with a WE shader.
+#[derive(Clone)]
 pub struct Pass {
     /// GLSL bodies, without a `#version` line.
     pub vertex: String,
     pub fragment: String,
     /// Uniform values, each sized to its GLSL type.
     pub constants: Vec<(String, Vec<f32>)>,
+    /// The material keys (and labels) scenes set constants by, with the constant each sets.
+    pub keys: Vec<(String, usize)>,
     /// Texture unit, and what it samples.
     pub textures: Vec<(u32, Input)>,
     /// One of the effect's buffers; `None` writes the effect's (or the layer's) output.
@@ -199,10 +339,17 @@ impl Scene {
             .as_array()
             .map(|a| a.iter().filter_map(Value::as_object).collect())
             .unwrap_or_default();
-        let by_id: HashMap<i64, &Map<String, Value>> = objects
+        let index: HashMap<i64, usize> = objects
             .iter()
-            .filter_map(|o| Some((o.get("id")?.as_i64()?, *o)))
+            .enumerate()
+            .filter_map(|(i, o)| Some((o.get("id")?.as_i64()?, i)))
             .collect();
+        let mut nodes: Vec<Node> = objects.iter().map(|o| node(o, &index, &props)).collect();
+        let library = script_library(files);
+        let scripts: Vec<Binding> = match library {
+            Some(_) => bindings(&objects, &props, &mut nodes),
+            None => Vec::new(),
+        };
 
         let (width, height) = (size("width", 1920.), size("height", 1080.));
         let mut ctx = Ctx {
@@ -215,6 +362,8 @@ impl Scene {
                 camera_distance(general, height, &props),
             ],
             decode,
+            // Scripts may show hidden objects, so those are built too.
+            keep_hidden: !scripts.is_empty(),
             images: HashMap::new(),
             videos: HashMap::new(),
             fonts: HashMap::new(),
@@ -228,13 +377,17 @@ impl Scene {
             videos: HashMap::new(),
             ambient: vec3(&props.floats(general.get("ambientcolor"), &[0., 0., 0.])),
             lights: Vec::new(),
+            nodes: Vec::new(),
+            scripts,
+            script_library: library,
+            user_properties: props.0.clone(),
             skipped: Vec::new(),
         };
-        for o in &objects {
+        for (i, o) in objects.iter().enumerate() {
             let str = |key| o.get(key).and_then(Value::as_str);
             if let Some(kind) = str("light") {
                 let name = str("name").filter(|n| !n.is_empty()).unwrap_or(kind);
-                match light(o, kind, &by_id, &props) {
+                match light(o, kind, &nodes, i, &props) {
                     Ok(Some(_)) if out.lights.len() == shader::MAX_LIGHTS => out
                         .skipped
                         .push(format!("{name}: past the {} lights", shader::MAX_LIGHTS)),
@@ -247,19 +400,19 @@ impl Scene {
             let built = match (str("image"), str("particle"), o.get("text")) {
                 (Some(model), ..) => {
                     let name = str("name").unwrap_or(model);
-                    image_layer(o, name, model, &by_id, &mut ctx, &mut out.skipped)
+                    image_layer(o, name, model, &nodes, i, &mut ctx, &mut out.skipped)
                         .map(|l| l.map(Object::Layer))
                         .map_err(|e| (name, e))
                 }
                 (None, None, Some(_)) => {
                     let name = str("name").unwrap_or("text");
-                    text_layer(o, name, &by_id, &mut ctx, &mut out.skipped)
+                    text_layer(o, name, &mut nodes, i, &mut ctx, &mut out.skipped)
                         .map(|l| l.map(Object::Layer))
                         .map_err(|e| (name, e))
                 }
                 (None, Some(file), _) => {
                     let name = str("name").unwrap_or(file);
-                    particles(o, name, file, &by_id, &mut ctx, &mut out.skipped)
+                    particles(o, name, file, &nodes, i, &mut ctx, &mut out.skipped)
                         .map(|p| p.map(Object::Particles))
                         .map_err(|e| (name, e))
                 }
@@ -272,6 +425,7 @@ impl Scene {
             }
         }
         out.share_particles();
+        out.nodes = nodes;
         out.images = ctx.images;
         out.videos = ctx.videos;
         Ok(out)
@@ -309,10 +463,12 @@ struct Ctx<'a> {
     /// Where perspective particle systems are seen from.
     eye: [f32; 3],
     decode: bool,
+    /// Builds objects that start out hidden.
+    keep_hidden: bool,
     images: HashMap<String, Image>,
     videos: HashMap<String, Video>,
     /// Fonts text layers use, by their name in the scene.
-    fonts: HashMap<String, ab_glyph::FontVec>,
+    fonts: HashMap<String, Arc<ab_glyph::FontVec>>,
 }
 
 /// Where a pass's material lives, and the buffers it may name.
@@ -336,15 +492,19 @@ fn image_layer(
     o: &Map<String, Value>,
     name: &str,
     model: &str,
-    by_id: &HashMap<i64, &Map<String, Value>>,
+    nodes: &[Node],
+    node: usize,
     ctx: &mut Ctx,
     skipped: &mut Vec<String>,
 ) -> io::Result<Option<Layer>> {
+    if !ctx.keep_hidden && !shown(nodes, node) {
+        return Ok(None);
+    }
     let model = ctx
         .files
         .json(model)
         .ok_or_else(|| invalid("model is missing"))?;
-    layer(o, name, &model, None, by_id, ctx, skipped)
+    layer(o, name, &model, None, nodes, node, ctx, skipped)
 }
 
 /// Builds a text object's layer: its text rasterized into a texture that WE's font material
@@ -352,46 +512,48 @@ fn image_layer(
 fn text_layer(
     o: &Map<String, Value>,
     name: &str,
-    by_id: &HashMap<i64, &Map<String, Value>>,
+    nodes: &mut [Node],
+    node: usize,
     ctx: &mut Ctx,
     skipped: &mut Vec<String>,
 ) -> io::Result<Option<Layer>> {
     let props = ctx.props;
-    if world(o, by_id, &props, 0).is_none() {
+    if !ctx.keep_hidden && !shown(nodes, node) {
         return Ok(None);
     }
     let font_name = o.get("font").and_then(Value::as_str).unwrap_or_default();
-    if !ctx.fonts.contains_key(font_name) {
-        let bytes = font_file(font_name, ctx.files)
-            .ok_or_else(|| invalid(&format!("font {font_name} is missing")))?;
-        ctx.fonts.insert(font_name.to_owned(), text::font(bytes)?);
-    }
+    let font = match ctx.fonts.get(font_name) {
+        Some(f) => f.clone(),
+        None => {
+            let bytes = font_file(font_name, ctx.files)
+                .ok_or_else(|| invalid(&format!("font {font_name} is missing")))?;
+            let f = Arc::new(text::font(bytes)?);
+            ctx.fonts.insert(font_name.to_owned(), f.clone());
+            f
+        }
+    };
     let string = |key: &str| props.string(o.get(key)).unwrap_or_default();
-    let style = text::Style {
+    let text = Text {
+        string: string("text"),
+        font,
         pointsize: props.float(o.get("pointsize"), 32.),
         padding: props.float(o.get("padding"), 0.),
-        size: vec2(&props.floats(o.get("size"), &[0., 0.])),
         align: [
             text::Align::parse(&string("horizontalalign")),
             text::Align::parse(&string("verticalalign")),
         ],
-        max_width: props
-            .bool(o.get("limitwidth"), false)
-            .then(|| props.float(o.get("maxwidth"), 0.))
-            .filter(|w| *w > 0.),
-        max_rows: props
-            .bool(o.get("limitrows"), false)
-            .then(|| props.float(o.get("maxrows"), 1.) as usize),
+        max_width: props.float(o.get("maxwidth"), 0.),
+        limit_width: props.bool(o.get("limitwidth"), false),
+        max_rows: props.float(o.get("maxrows"), 1.),
+        limit_rows: props.bool(o.get("limitrows"), false),
     };
-    let raster = text::raster(&ctx.fonts[font_name], &string("text"), &style);
-    let key = format!("text {}", o.get("id").map_or(Value::Null, Value::clone));
+    let raster = text::raster(&text.font, &text.string, &text.style(nodes[node].size));
+    nodes[node].text = Some(text);
+    let key = format!("text {}", nodes[node].id);
     ctx.images.insert(key.clone(), raster.image);
     let model = json!({"material": "materials/fonts/basefont.json", "textures": [key]});
-    let quad = Quad {
-        size: raster.size,
-        centre: raster.centre,
-    };
-    layer(o, name, &model, Some(quad), by_id, ctx, skipped)
+    let quad = quad(raster.size, raster.centre);
+    layer(o, name, &model, Some(quad), nodes, node, ctx, skipped)
 }
 
 /// A font file: the scene's or WE's, or for WE's `systemfont_<family>` the system's closest.
@@ -408,28 +570,21 @@ fn font_file(name: &str, files: &Files) -> Option<Vec<u8>> {
         .or_else(|| files.read("fonts/NotoSans-Regular.ttf"))
 }
 
-/// Where a layer's quad goes when its texture decides it rather than the object's size: its size
-/// and its centre from the object's origin, in layer units.
-struct Quad {
-    size: [f32; 2],
-    centre: [f32; 2],
-}
-
 /// Builds a layer from its model (an image's model file, or what stands in for one); `None` for
 /// hidden layers and ones that only matter with effects.
+#[allow(clippy::too_many_arguments)]
 fn layer(
     o: &Map<String, Value>,
     name: &str,
     model: &Value,
-    quad: Option<Quad>,
-    by_id: &HashMap<i64, &Map<String, Value>>,
+    text_quad: Option<[[f32; 2]; 4]>,
+    nodes: &[Node],
+    node: usize,
     ctx: &mut Ctx,
     skipped: &mut Vec<String>,
 ) -> io::Result<Option<Layer>> {
     let props = ctx.props;
-    let Some(world) = world(o, by_id, &props, 0) else {
-        return Ok(None);
-    };
+    let world = world(nodes, node);
     // Fullscreen layers are passthrough layers over the whole scene. Their own material samples
     // the frame with uvs, upside down under GL; composelayer finds it by screen position.
     let fullscreen = model["fullscreen"] == true;
@@ -443,9 +598,12 @@ fn layer(
         .ok_or_else(|| invalid("material is missing"))?;
     let mat_pass = &material["passes"][0];
 
-    let color = vec3(&props.floats(o.get("color"), &[1., 1., 1.]));
-    let brightness = props.float(o.get("brightness"), 1.);
-    let alpha = props.float(o.get("alpha"), 1.);
+    let Node {
+        color,
+        brightness,
+        alpha,
+        ..
+    } = nodes[node];
     // The stock image shaders take alpha and brightness under these material keys.
     let object = json!({"Alpha": alpha, "Brightness": brightness});
     // A model naming textures stands in for the scene picking them.
@@ -475,19 +633,20 @@ fn layer(
             Input::Buffer(_) | Input::Frame => None,
         })
         .map_or([1., 1.], |size| size.map(|v| v as f32));
-    let [w, h] = match (fullscreen, &quad) {
-        (true, _) => ctx.scene,
-        (false, Some(q)) => q.size,
-        (false, None) => vec2(&props.floats(o.get("size"), &natural)),
+    let [w, h] = match fullscreen {
+        true => ctx.scene,
+        false => vec2(&props.floats(o.get("size"), &natural)),
     };
     if w <= 0. || h <= 0. {
         return Err(invalid("layer has no size"));
     }
-    let [cx, cy] = quad.map_or([0., 0.], |q| q.centre);
-    let corners = match fullscreen {
-        true => [[0., h], [w, h], [0., 0.], [w, 0.]],
-        false => [[-w, h], [w, h], [-w, -h], [w, -h]]
-            .map(|[x, y]| world.apply([x / 2. + cx, y / 2. + cy])),
+    let quad = match fullscreen {
+        true => None,
+        false => Some(text_quad.unwrap_or_else(|| quad([w, h], [0., 0.]))),
+    };
+    let corners = match quad {
+        Some(q) => q.map(|p| world.apply(p)),
+        None => [[0., h], [w, h], [0., 0.], [w, 0.]],
     };
     // Effects run at the texture's resolution; solid layers have none and use their size.
     let [bw, bh] = match natural {
@@ -510,17 +669,19 @@ fn layer(
     };
 
     let mut effects = Vec::new();
-    for e in o
+    for (index, e) in o
         .get("effects")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
+        .enumerate()
     {
-        if !props.bool(e.get("visible"), true) {
+        // Scripts may show hidden effects; the node says which show.
+        if !ctx.keep_hidden && !props.bool(e.get("visible"), true) {
             continue;
         }
         let file = e["file"].as_str().unwrap_or_default();
-        match effect(file, e, ctx) {
+        match effect(file, index, e, ctx) {
             Ok(fx) => effects.push(fx),
             // A solid is a canvas for its effects (audio bars, gradients); alone it's a box.
             Err(err) if model["solidlayer"] == true => {
@@ -536,8 +697,10 @@ fn layer(
     }
     Ok(Some(Layer {
         name: name.to_owned(),
+        node,
         solid: model["solidlayer"] == true,
         corners,
+        quad,
         blend,
         size,
         material,
@@ -549,16 +712,17 @@ fn layer(
 fn light(
     o: &Map<String, Value>,
     kind: &str,
-    by_id: &HashMap<i64, &Map<String, Value>>,
+    nodes: &[Node],
+    node: usize,
     props: &Props,
 ) -> io::Result<Option<Light>> {
     if !matches!(kind, "point" | "lpoint") {
         return Err(invalid(&format!("{kind} lights are not supported yet")));
     }
-    let Some(world) = world(o, by_id, props, 0) else {
+    if !shown(nodes, node) {
         return Ok(None);
-    };
-    let [x, y] = world.apply([0., 0.]);
+    }
+    let [x, y] = world(nodes, node).apply([0., 0.]);
     let z = props.floats(o.get("origin"), &[0.; 3])[2];
     let intensity = props.float(o.get("intensity"), 1.);
     let color = vec3(&props.floats(o.get("color"), &[1.; 3]));
@@ -577,14 +741,16 @@ fn particles(
     o: &Map<String, Value>,
     name: &str,
     file: &str,
-    by_id: &HashMap<i64, &Map<String, Value>>,
+    nodes: &[Node],
+    node: usize,
     ctx: &mut Ctx,
     skipped: &mut Vec<String>,
 ) -> io::Result<Option<Particles>> {
     let props = ctx.props;
-    let Some(world) = world(o, by_id, &props, 0) else {
+    if !ctx.keep_hidden && !shown(nodes, node) {
         return Ok(None);
-    };
+    }
+    let world = world(nodes, node);
     let over = o.get("instanceoverride").unwrap_or(&Value::Null);
     let factor = |key| props.float(over.get(key), 1.);
     let color = match (over.get("colorn"), over.get("color")) {
@@ -606,6 +772,7 @@ fn particles(
     };
     let system = System {
         name,
+        node,
         file,
         transform: world.0,
         depth: props
@@ -624,6 +791,7 @@ fn particles(
 /// A particle system file to load, and what the scene or its parent changes about it.
 struct System<'a> {
     name: &'a str,
+    node: usize,
     file: &'a str,
     transform: [f32; 6],
     depth: f32,
@@ -715,6 +883,7 @@ impl System<'_> {
         for entry in definition.children.iter().filter(|_| depth < 2) {
             let child = System {
                 name,
+                node: self.node,
                 file: &entry.file,
                 transform: self.transform,
                 depth: self.depth,
@@ -735,6 +904,7 @@ impl System<'_> {
         let max = self.max.unwrap_or(definition.max);
         Ok(Particles {
             name: name.to_owned(),
+            node: self.node,
             transform: self.transform,
             depth: self.depth,
             eye: definition.perspective.then_some(ctx.eye),
@@ -749,7 +919,7 @@ impl System<'_> {
 }
 
 /// Loads an effect from its `effect.json` and the scene's settings for it.
-fn effect(file: &str, instance: &Value, ctx: &mut Ctx) -> io::Result<Effect> {
+fn effect(file: &str, index: usize, instance: &Value, ctx: &mut Ctx) -> io::Result<Effect> {
     let def = ctx
         .files
         .json(file)
@@ -830,6 +1000,7 @@ fn effect(file: &str, instance: &Value, ctx: &mut Ctx) -> io::Result<Effect> {
     }
     Ok(Effect {
         name: file.to_owned(),
+        index,
         buffers,
         passes,
     })
@@ -927,6 +1098,7 @@ fn pass(
     combos.insert("SCENE_ORTHO".to_owned(), 1);
 
     let mut constants = Vec::new();
+    let mut names = Vec::new();
     for u in &uniforms {
         let (Some(n), Some(key)) = (shader::float_count(&u.ty), u.meta["material"].as_str()) else {
             continue;
@@ -949,6 +1121,9 @@ fn pass(
             .or_else(|| fallback.get(key));
         let mut v = ctx.props.floats(value, &default);
         v.truncate(n);
+        for k in keys.iter().flatten() {
+            names.push(((*k).to_owned(), constants.len()));
+        }
         constants.push((u.name.clone(), v));
     }
 
@@ -957,6 +1132,7 @@ fn pass(
         vertex,
         fragment,
         constants,
+        keys: names,
         textures,
         target: None,
     })
@@ -1034,31 +1210,119 @@ fn camera_distance(general: &Value, height: f32, props: &Props) -> f32 {
     }
 }
 
-/// The object's transform to scene space, or `None` if it or a parent is hidden.
-fn world(
-    o: &Map<String, Value>,
-    by_id: &HashMap<i64, &Map<String, Value>>,
-    props: &Props,
-    depth: u32,
-) -> Option<Affine> {
-    if depth > 32 || !props.bool(o.get("visible"), true) {
-        return None;
+/// An object's starting state. A parent that isn't in the scene hides it, as WE does.
+fn node(o: &Map<String, Value>, index: &HashMap<i64, usize>, props: &Props) -> Node {
+    let parent = o.get("parent").and_then(Value::as_i64);
+    let parent_index = parent.and_then(|id| index.get(&id).copied());
+    Node {
+        id: o.get("id").and_then(Value::as_i64).unwrap_or(-1),
+        name: o
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        parent: parent_index,
+        origin: vec3(&props.floats(o.get("origin"), &[0.; 3])),
+        scale: vec3(&props.floats(o.get("scale"), &[1.; 3])),
+        angles: vec3(&props.floats(o.get("angles"), &[0.; 3])),
+        visible: props.bool(o.get("visible"), true) && (parent.is_none() || parent_index.is_some()),
+        alpha: props.float(o.get("alpha"), 1.),
+        color: vec3(&props.floats(o.get("color"), &[1.; 3])),
+        brightness: props.float(o.get("brightness"), 1.),
+        size: vec2(&props.floats(o.get("size"), &[0., 0.])),
+        text: None,
+        effects: o
+            .get("effects")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|e| props.bool(e.get("visible"), true))
+            .collect(),
+        constants: Vec::new(),
     }
-    let origin = props.floats(o.get("origin"), &[0., 0.]);
-    let scale = props.floats(o.get("scale"), &[1., 1.]);
-    let angles = props.floats(o.get("angles"), &[0., 0., 0.]);
-    let local = Affine::new(vec2(&origin), vec2(&scale), angles[2]);
-    match o.get("parent").and_then(Value::as_i64) {
-        Some(id) => Some(world(by_id.get(&id)?, by_id, props, depth + 1)?.then(local)),
-        None => Some(local),
+}
+
+/// The scripts on objects' and their effects' properties, in the scene's order. Effect
+/// properties are named `effect:<effect>:visible` and `effect:<effect>:<pass>:<key>`; the
+/// constants they drive go into the nodes.
+fn bindings(objects: &[&Map<String, Value>], props: &Props, nodes: &mut [Node]) -> Vec<Binding> {
+    let mut out = Vec::new();
+    let mut bind = |node: usize, property: String, script: &Value| {
+        let source = script.get("script").and_then(Value::as_str)?;
+        let properties = script
+            .get("scriptproperties")
+            .and_then(Value::as_object)
+            .map(|m| {
+                m.iter()
+                    .map(|(k, v)| (k.clone(), props.resolve(v).into_owned()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        out.push(Binding {
+            node,
+            property,
+            source: source.to_owned(),
+            properties,
+        });
+        Some(())
+    };
+    for (node, o) in objects.iter().enumerate() {
+        for property in SCRIPTED {
+            if let Some(script) = o.get(property) {
+                bind(node, property.to_owned(), script);
+            }
+        }
+        let effects = o.get("effects").and_then(Value::as_array);
+        for (e, effect) in effects.into_iter().flatten().enumerate() {
+            if let Some(script) = effect.get("visible") {
+                bind(node, format!("effect:{e}:visible"), script);
+            }
+            let passes = effect.get("passes").and_then(Value::as_array);
+            for (p, pass) in passes.into_iter().flatten().enumerate() {
+                let values = pass.get("constantshadervalues").and_then(Value::as_object);
+                for (key, script) in values.into_iter().flatten() {
+                    if bind(node, format!("effect:{e}:{p}:{key}"), script).is_some() {
+                        nodes[node].constants.push(Constant {
+                            effect: e,
+                            pass: p,
+                            key: key.clone(),
+                            value: props.floats(Some(script), &[]),
+                        });
+                    }
+                }
+            }
+        }
     }
+    out
+}
+
+/// WE's script classes and modules, from its assets.
+fn script_library(files: &Files) -> Option<(String, Vec<(String, String)>)> {
+    let read = |name: &str| String::from_utf8(files.read(name)?).ok();
+    let classes = read("scripts/jsclasses/baseclasses.js")?;
+    let modules = [
+        ("WEMath", "wemath"),
+        ("WEColor", "wecolor"),
+        ("WEVector", "wevector"),
+    ]
+    .into_iter()
+    .filter_map(|(name, file)| {
+        Some((
+            name.to_owned(),
+            read(&format!("scripts/jsmodules/{file}.js"))?,
+        ))
+    })
+    .collect();
+    Some((classes, modules))
 }
 
 /// 2D affine map: x' = a x + c y + e, y' = b x + d y + f.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Affine([f32; 6]);
+pub struct Affine(pub [f32; 6]);
 
 impl Affine {
+    const IDENTITY: Self = Self([1., 0., 0., 1., 0., 0.]);
+
     /// Translate, then rotate (radians, counter-clockwise), then scale.
     fn new([x, y]: [f32; 2], [sx, sy]: [f32; 2], angle: f32) -> Self {
         let (s, c) = angle.sin_cos();
@@ -1078,7 +1342,7 @@ impl Affine {
         [a * x + c * y, b * x + d * y]
     }
 
-    fn apply(self, p: [f32; 2]) -> [f32; 2] {
+    pub fn apply(self, p: [f32; 2]) -> [f32; 2] {
         let [x, y] = self.apply_linear(p);
         [x + self.0[4], y + self.0[5]]
     }
@@ -1254,40 +1518,59 @@ mod tests {
         assert_eq!(p.floats(Some(&json!("3 4")), &[0., 0., 9.]), [3., 4., 9.]);
     }
 
+    fn nodes(objects: &[Value]) -> Vec<Node> {
+        let objects: Vec<_> = objects.iter().map(|o| o.as_object().unwrap()).collect();
+        let index = objects
+            .iter()
+            .enumerate()
+            .filter_map(|(i, o)| Some((o.get("id")?.as_i64()?, i)))
+            .collect();
+        let none = json!({});
+        objects
+            .iter()
+            .map(|o| node(o, &index, &props(&none)))
+            .collect()
+    }
+
     #[test]
     fn parent_transforms() {
-        let parent =
-            json!({"id": 1, "origin": "100 100 0", "scale": "2 2 1", "angles": "0 0 1.5707964"});
-        let child = json!({"id": 2, "parent": 1, "origin": "10 0 0"});
-        let hidden = json!({"id": 3, "parent": 4});
-        let none = json!({});
-        let by_id = HashMap::from([
-            (1, parent.as_object().unwrap()),
-            (2, child.as_object().unwrap()),
+        let nodes = nodes(&[
+            json!({"id": 1, "origin": "100 100 0", "scale": "2 2 1", "angles": "0 0 1.5707964"}),
+            json!({"id": 2, "parent": 1, "origin": "10 0 0"}),
+            json!({"id": 3, "parent": 4}),
         ]);
-        let w = world(child.as_object().unwrap(), &by_id, &props(&none), 0).unwrap();
         // The parent's scale doubles the child's offset, and its quarter turn points it up.
-        let [x, y] = w.apply([0., 0.]);
+        let [x, y] = world(&nodes, 1).apply([0., 0.]);
         assert!(
             (x - 100.).abs() < 1e-3 && (y - 120.).abs() < 1e-3,
             "{x} {y}"
         );
-        assert!(world(hidden.as_object().unwrap(), &by_id, &props(&none), 0).is_none());
+        assert!(shown(&nodes, 1) && !shown(&nodes, 2));
     }
 
     #[test]
     fn point_lights() {
-        let parent = json!({"id": 1, "origin": "100 0 0"});
-        let lamp = json!({"light": "lpoint", "parent": 1, "origin": "10 20 250",
-            "color": "1 0.5 0", "intensity": 2, "radius": 0, "exponent": 1.5});
-        let by_id = HashMap::from([(1, parent.as_object().unwrap())]);
+        let nodes = nodes(&[
+            json!({"id": 1, "origin": "100 0 0"}),
+            json!({"light": "lpoint", "parent": 1, "origin": "10 20 250",
+                "color": "1 0.5 0", "intensity": 2, "radius": 0, "exponent": 1.5}),
+        ]);
+        let lamp = json!({"origin": "10 20 250", "color": "1 0.5 0", "intensity": 2,
+            "radius": 0, "exponent": 1.5});
         let none = json!({});
-        let l = light(lamp.as_object().unwrap(), "lpoint", &by_id, &props(&none))
-            .unwrap()
-            .unwrap();
+        let l = light(
+            lamp.as_object().unwrap(),
+            "lpoint",
+            &nodes,
+            1,
+            &props(&none),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(l.origin, [110., 20., 250.]);
         assert_eq!(l.color, [2., 1., 0.]);
         assert_eq!((l.radius, l.exponent), (1., 1.5));
-        assert!(light(lamp.as_object().unwrap(), "lspot", &by_id, &props(&none)).is_err());
+        let lspot = light(lamp.as_object().unwrap(), "lspot", &nodes, 1, &props(&none));
+        assert!(lspot.is_err());
     }
 }

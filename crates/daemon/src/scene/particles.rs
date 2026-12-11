@@ -27,6 +27,10 @@ const CORNERS: [[f32; 2]; 4] = [[0., 0.], [1., 0.], [0., 1.], [1., 1.]];
 pub(super) struct System {
     sim: Simulation,
     nodes: Vec<Node>,
+    /// The scene node that places it.
+    pub(super) node: usize,
+    /// Hidden by a script: it keeps running, undrawn.
+    pub(super) hidden: bool,
 }
 
 /// What drawing one system of the tree takes.
@@ -39,6 +43,10 @@ struct Node {
     rope: bool,
     /// System space to scene space, through the perspective camera for perspective systems.
     model: [f32; 16],
+    /// Scales system z.
+    depth: f32,
+    /// The perspective camera, for perspective systems.
+    eye: Option<[f32; 3]>,
     vertices: glow::Buffer,
     /// Two triangles per particle, for as many as the system can hold; never changes.
     indices: glow::Buffer,
@@ -56,12 +64,25 @@ impl System {
         steps: Vec<Option<Step>>,
         seed: u64,
     ) -> Result<Self> {
+        let node = root.node;
         let mut nodes = Vec::new();
         let mut steps = steps.into_iter();
         let mut sim = unsafe { grow(gl, root, &mut steps, seed, &mut nodes)? }
             .ok_or("its material didn't compile")?;
         sim.start();
-        Ok(Self { sim, nodes })
+        Ok(Self {
+            sim,
+            nodes,
+            node,
+            hidden: false,
+        })
+    }
+
+    /// Moves the systems to `transform` (system space to scene space, as [`Particles`] has it).
+    pub(super) fn place(&mut self, transform: [f32; 6]) {
+        for node in &mut self.nodes {
+            node.model = model(transform, node.depth, node.eye);
+        }
     }
 
     /// True when some system in it draws over a copy of the frame (refracts).
@@ -74,6 +95,9 @@ impl System {
     }
 
     pub(super) unsafe fn draw(&mut self, f: &Frame) {
+        if self.hidden {
+            return;
+        }
         for (node, sim) in self.nodes.iter_mut().zip(self.sim.tree()) {
             unsafe { node.draw(f, sim) };
         }
@@ -127,18 +151,6 @@ impl Node {
             .flat_map(|q| [0, 1, 2, 2, 1, 3].map(|k| q * 4 + k))
             .flat_map(u32::to_ne_bytes)
             .collect();
-        let [a, b, c, d, e, f] = system.transform;
-        #[rustfmt::skip]
-        let model = [
-            a, b, 0., 0.,
-            c, d, 0., 0.,
-            0., 0., system.depth, 0.,
-            e, f, 0., 1.,
-        ];
-        let model = match system.eye {
-            Some(eye) => mul(&perspective(eye), &model),
-            None => model,
-        };
         unsafe {
             let index_buffer = gl.create_buffer()?;
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(index_buffer));
@@ -149,7 +161,9 @@ impl Node {
                 blend: system.blend,
                 lag,
                 rope,
-                model,
+                model: model(system.transform, system.depth, system.eye),
+                depth: system.depth,
+                eye: system.eye,
                 vertices: gl.create_buffer()?,
                 indices: index_buffer,
             })
@@ -200,6 +214,22 @@ impl Node {
                 0,
             );
         }
+    }
+}
+
+/// System space to scene space: the 2D transform, z scaled by `depth`, then for perspective
+/// systems the camera at `eye`.
+fn model([a, b, c, d, e, f]: [f32; 6], depth: f32, eye: Option<[f32; 3]>) -> [f32; 16] {
+    #[rustfmt::skip]
+    let flat = [
+        a, b, 0., 0.,
+        c, d, 0., 0.,
+        0., 0., depth, 0.,
+        e, f, 0., 1.,
+    ];
+    match eye {
+        Some(eye) => mul(&perspective(eye), &flat),
+        None => flat,
     }
 }
 

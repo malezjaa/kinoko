@@ -58,9 +58,6 @@ pub struct Particles {
     pub overrides: Overrides,
     /// Its share of the scene's particle budget.
     pub max: usize,
-    /// It tints the frame behind it, bent by its normal map: the material reads a copy of the
-    /// frame (`_rt_FullFrameBuffer`) on [`REFRACT_UNIT`].
-    pub refract: bool,
     /// Systems that run off this one, drawn after it.
     pub children: Vec<Child>,
 }
@@ -73,7 +70,7 @@ pub struct Child {
 }
 
 /// The texture unit refracting particles read the frame from.
-pub const REFRACT_UNIT: u32 = 3;
+const REFRACT_UNIT: u32 = 3;
 
 pub struct Effect {
     pub name: String,
@@ -102,6 +99,8 @@ pub enum Input {
     Image(String),
     /// [`PREVIOUS`] or one of the effect's buffers.
     Buffer(String),
+    /// The frame drawn so far (`_rt_FullFrameBuffer`), in screen space: v runs up.
+    Frame,
 }
 
 /// The buffer an effect reads its input from.
@@ -181,15 +180,17 @@ impl Scene {
             .filter_map(|o| Some((o.get("id")?.as_i64()?, *o)))
             .collect();
 
+        let (width, height) = (size("width", 1920.), size("height", 1080.));
         let mut ctx = Ctx {
             files,
             props,
+            scene: [width, height],
             decode,
             images: HashMap::new(),
         };
         let mut out = Self {
-            width: size("width", 1920.),
-            height: size("height", 1080.),
+            width,
+            height,
             clear: vec3(&props.floats(general.get("clearcolor"), &[0., 0., 0.])),
             objects: Vec::new(),
             images: HashMap::new(),
@@ -250,6 +251,8 @@ impl Scene {
 struct Ctx<'a> {
     files: &'a Files,
     props: Props<'a>,
+    /// The scene's size, which fullscreen layers cover.
+    scene: [f32; 2],
     decode: bool,
     images: HashMap<String, Image>,
 }
@@ -287,14 +290,16 @@ fn layer(
         .files
         .json(model_name)
         .ok_or_else(|| invalid("model is missing"))?;
-    // shortcut: fullscreen and passthrough layers run effects over everything drawn before them;
-    // they need a copy of the frame so far, which comes after the per-layer pipeline.
-    if model["fullscreen"] == true || model["passthrough"] == true {
-        return Ok(None);
-    }
-    let material = model["material"]
-        .as_str()
-        .and_then(|m| ctx.files.json(m))
+    // Fullscreen layers are passthrough layers over the whole scene. Their own material samples
+    // the frame with uvs, upside down under GL; composelayer finds it by screen position.
+    let fullscreen = model["fullscreen"] == true;
+    let material = match fullscreen {
+        true => "materials/util/composelayer.json",
+        false => model["material"].as_str().unwrap_or_default(),
+    };
+    let material = ctx
+        .files
+        .json(material)
         .ok_or_else(|| invalid("material is missing"))?;
     let mat_pass = &material["passes"][0];
 
@@ -327,11 +332,17 @@ fn layer(
             _ => None,
         })
         .map_or([1., 1.], |i| [i.width as f32, i.height as f32]);
-    let [w, h] = vec2(&props.floats(o.get("size"), &natural));
+    let [w, h] = match fullscreen {
+        true => ctx.scene,
+        false => vec2(&props.floats(o.get("size"), &natural)),
+    };
     if w <= 0. || h <= 0. {
         return Err(invalid("layer has no size"));
     }
-    let corners = [[-w, h], [w, h], [-w, -h], [w, -h]].map(|[x, y]| world.apply([x / 2., y / 2.]));
+    let corners = match fullscreen {
+        true => [[0., h], [w, h], [0., 0.], [w, 0.]],
+        false => [[-w, h], [w, h], [-w, -h], [w, -h]].map(|[x, y]| world.apply([x / 2., y / 2.])),
+    };
     // Effects run at the texture's resolution; solid layers have none and use their size.
     let [bw, bh] = match natural {
         [1., 1.] => [w, h],
@@ -371,6 +382,11 @@ fn layer(
             }
             Err(err) => skipped.push(format!("{name}: effect {file}: {err}")),
         }
+    }
+    // Without effects a layer over the frame draws the frame again.
+    let compose = material.textures.iter().any(|(_, t)| *t == Input::Frame);
+    if compose && effects.is_empty() {
+        return Ok(None);
     }
     Ok(Some(Layer {
         name: name.to_owned(),
@@ -506,7 +522,10 @@ impl System<'_> {
             b if b == "additive" => Blend::Add,
             _ => Blend::Normal,
         };
-        let refract = ctx.props.float(mat_pass["combos"].get("REFRACT"), 0.) != 0.;
+        // Refracting particles tint the frame behind them, bent by their normal map.
+        if ctx.props.float(mat_pass["combos"].get("REFRACT"), 0.) != 0. {
+            material.textures.push((REFRACT_UNIT, Input::Frame));
+        }
 
         let mut children = Vec::new();
         // Children of children exist in WE; none in the library go deeper, and a system
@@ -539,7 +558,6 @@ impl System<'_> {
             max: ((max as f32 * self.count) as usize).min(particle::MAX_PER_SYSTEM),
             definition,
             overrides: self.overrides,
-            refract,
             children,
         })
     }
@@ -595,7 +613,7 @@ fn effect(file: &str, instance: &Value, ctx: &mut Ctx) -> io::Result<Effect> {
         pass.target = p["target"].as_str().map(str::to_owned);
         let names = pass.textures.iter().filter_map(|(_, t)| match t {
             Input::Buffer(n) => Some(n),
-            Input::Image(_) => None,
+            Input::Image(_) | Input::Frame => None,
         });
         if let Some(n) = names.chain(&pass.target).find(|n| !known(n)) {
             return Err(invalid(&format!("needs render target {n}")));
@@ -754,6 +772,9 @@ fn sheet<'c>(material: &Pass, ctx: &'c Ctx) -> Option<(&'c Image, tex::Sheet)> {
 impl Ctx<'_> {
     /// A texture name from a material: a render target, or an image it loads once.
     fn input(&mut self, name: &str, scope: &Scope) -> io::Result<Input> {
+        if name == "_rt_FullFrameBuffer" {
+            return Ok(Input::Frame);
+        }
         if name.starts_with("_rt_") || scope.buffers.iter().any(|(b, _)| b == name) {
             return Ok(Input::Buffer(name.to_owned()));
         }

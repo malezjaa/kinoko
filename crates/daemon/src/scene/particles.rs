@@ -4,7 +4,7 @@
 
 use glow::HasContext;
 use kinoko_core::particle::{Renderer, Simulation};
-use kinoko_core::scene::{Blend, Particles, REFRACT_UNIT};
+use kinoko_core::scene::{Blend, Particles};
 
 use super::{Frame, Step, blend_func, bytes, layout};
 use crate::Result;
@@ -33,7 +33,6 @@ pub(super) struct System {
 struct Node {
     step: Step,
     blend: Blend,
-    refract: bool,
     /// Moves each quad by this many seconds of its velocity: rope trails hang behind.
     lag: f32,
     /// System space to scene space.
@@ -63,9 +62,9 @@ impl System {
         Ok(Self { sim, nodes })
     }
 
-    /// True when some system in it draws over a copy of the frame.
-    pub(super) fn refracts(&self) -> bool {
-        self.nodes.iter().any(|n| n.refract)
+    /// True when some system in it draws over a copy of the frame (refracts).
+    pub(super) fn reads_frame(&self) -> bool {
+        self.nodes.iter().any(|n| n.step.frame.is_some())
     }
 
     pub(super) fn advance(&mut self, dt: f32) {
@@ -135,7 +134,6 @@ impl Node {
                 scratch: Vec::with_capacity(system.max * 4 * FLOATS),
                 step,
                 blend: system.blend,
-                refract: system.refract,
                 lag,
                 #[rustfmt::skip]
                 model: [
@@ -153,7 +151,8 @@ impl Node {
     unsafe fn draw(&mut self, f: &Frame, sim: &Simulation) {
         let particles = sim.particles();
         // Without the frame behind them refracting particles would tint garbage.
-        if particles.is_empty() || (self.refract && f.copy.is_none()) {
+        let reads = self.step.frame.is_some();
+        if particles.is_empty() || (reads && f.copy.is_none()) {
             return;
         }
         self.scratch.clear();
@@ -177,8 +176,8 @@ impl Node {
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(self.indices));
             let p = f.program(&self.step);
             f.screen();
-            if self.refract {
-                f.copy_frame(REFRACT_UNIT);
+            if reads {
+                f.copy_frame(f.everywhere());
             }
             let mode = blend_func(gl, self.blend);
             f.uniforms(p, &self.step, &mul(&f.mvp, &self.model), mode);

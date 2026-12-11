@@ -3,6 +3,9 @@
 //! Each layer is its material pass, then its effects. A layer without effects draws straight to
 //! the screen. With effects, the material and each effect render into the layer's own buffers
 //! (ping-pong), and the last pass draws onto the screen.
+//!
+//! Some passes read the frame drawn so far: passthrough layers, refracting particles, and the
+//! blend modes GL can't do. They read a copy of it, taken just before they draw.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -146,6 +149,8 @@ struct Step {
     program: usize,
     constants: Vec<(Option<glow::UniformLocation>, Vec<f32>)>,
     textures: Vec<(u32, Tex)>,
+    /// The unit it reads the frame copy on.
+    frame: Option<u32>,
     /// Index into the layer's buffers; `None` draws onto the screen.
     target: Option<usize>,
 }
@@ -155,6 +160,13 @@ struct Run {
     blend: Blend,
     buffers: Vec<Buffer>,
     steps: Vec<Step>,
+}
+
+impl Run {
+    /// True when it draws over a copy of the frame.
+    fn reads_frame(&self) -> bool {
+        matches!(self.blend, Blend::Mode(_)) || self.steps.iter().any(|s| s.frame.is_some())
+    }
 }
 
 /// What the scene draws, back to front.
@@ -283,6 +295,12 @@ impl ScenePlayer {
                 Err(e) => report(&effect.name, &e),
             }
         }
+        // A layer over the frame only matters through its effects; its material alone fills the
+        // screen with what's under it.
+        let compose = layer.material.textures.iter().any(|(_, t)| *t == Input::Frame);
+        if compose && effects.is_empty() {
+            return None;
+        }
 
         let mut run = Run {
             corners: layer.corners,
@@ -403,8 +421,13 @@ impl ScenePlayer {
             .map(|(name, v)| (unsafe { gl.get_uniform_location(id, name) }, v.clone()))
             .collect();
         let mut textures = Vec::new();
+        let mut frame = None;
         for (unit, input) in &pass.textures {
             let tex = match input {
+                Input::Frame => {
+                    frame = Some(*unit);
+                    None
+                }
                 Input::Buffer(n) => named
                     .iter()
                     .find(|(b, _)| b == n)
@@ -427,6 +450,7 @@ impl ScenePlayer {
             program,
             constants,
             textures,
+            frame,
             target: None,
         }
     }
@@ -554,8 +578,8 @@ impl ScenePlayer {
             -sw / 2. * ax, -sh / 2. * ay, 0., 1.,
         ];
         let copies = self.items.iter().any(|i| match i {
-            Item::Layer(run) => matches!(run.blend, Blend::Mode(_)),
-            Item::Particles(system) => system.refracts(),
+            Item::Layer(run) => run.reads_frame(),
+            Item::Particles(system) => system.reads_frame(),
         });
         if copies && self.frame.is_none_or(|(_, size)| size != [width, height]) {
             self.frame = unsafe { frame(&self.gl, self.frame.map(|(t, _)| t), [width, height]) }
@@ -615,7 +639,7 @@ struct Frame<'a> {
     size: [i32; 2],
     dt: f32,
     time: f32,
-    /// Where `Blend::Mode` layers and refracting particles copy the frame to.
+    /// Where passes that read the frame copy it to.
     copy: Option<glow::Texture>,
 }
 
@@ -658,6 +682,13 @@ impl Frame<'_> {
             for (loc, v) in &step.constants {
                 set(gl, loc.as_ref(), v);
             }
+            if let (Some(unit), Some(copy)) = (step.frame, self.copy) {
+                gl.active_texture(glow::TEXTURE0 + unit);
+                gl.bind_texture(glow::TEXTURE_2D, Some(copy));
+                if let Some(r) = p.resolution.get(unit as usize) {
+                    gl.uniform_4_f32(r.as_ref(), w, h, w, h);
+                }
+            }
             for &(unit, t) in &step.textures {
                 gl.active_texture(glow::TEXTURE0 + unit);
                 gl.bind_texture(glow::TEXTURE_2D, Some(t.id));
@@ -673,19 +704,44 @@ impl Frame<'_> {
         }
     }
 
-    /// Copies what's on screen so far into the frame copy, bound on `unit`; false without one.
-    unsafe fn copy_frame(&self, unit: u32) -> bool {
+    /// Copies what's on screen so far into the frame copy, within `area` (x, y, width, height
+    /// in pixels), and leaves it bound on [`FRAME_UNIT`]; false without a copy.
+    unsafe fn copy_frame(&self, [x, y, w, h]: [i32; 4]) -> bool {
         let Some(copy) = self.copy else {
             return false;
         };
-        let [w, h] = self.size;
         let gl = self.gl;
         unsafe {
-            gl.active_texture(glow::TEXTURE0 + unit);
+            gl.active_texture(glow::TEXTURE0 + FRAME_UNIT);
             gl.bind_texture(glow::TEXTURE_2D, Some(copy));
-            gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, 0, 0, 0, 0, w, h);
+            if w > 0 && h > 0 {
+                gl.copy_tex_sub_image_2d(glow::TEXTURE_2D, 0, x, y, x, y, w, h);
+            }
         }
         true
+    }
+
+    /// The whole screen, as an area to copy.
+    fn everywhere(&self) -> [i32; 4] {
+        [0, 0, self.size[0], self.size[1]]
+    }
+
+    /// The pixels scene-space `corners` cover on screen, clipped to it.
+    fn area(&self, corners: &[[f32; 2]; 4]) -> [i32; 4] {
+        let [w, h] = self.size.map(|v| v as f32);
+        let m = &self.mvp;
+        let pixels = corners.map(|[x, y]| {
+            let px = ((m[0] * x + m[4] * y + m[12]) + 1.) / 2. * w;
+            let py = ((m[1] * x + m[5] * y + m[13]) + 1.) / 2. * h;
+            [px, py]
+        });
+        let lo = |i: usize| pixels.iter().map(|p| p[i]).fold(f32::MAX, f32::min);
+        let hi = |i: usize| pixels.iter().map(|p| p[i]).fold(f32::MIN, f32::max);
+        let x0 = (lo(0).floor().max(0.) as i32).min(self.size[0]);
+        let y0 = (lo(1).floor().max(0.) as i32).min(self.size[1]);
+        let x1 = (hi(0).ceil().max(0.) as i32).min(self.size[0]);
+        let y1 = (hi(1).ceil().max(0.) as i32).min(self.size[1]);
+        [x0, y0, x1 - x0, y1 - y0]
     }
 
     /// Runs an image layer's steps: into its buffers, and the last onto the screen.
@@ -693,25 +749,34 @@ impl Frame<'_> {
         let gl = self.gl;
         // Corners are top-left, top-right, bottom-left, bottom-right: a triangle strip.
         let uvs = [[0., 0.], [1., 0.], [0., 1.], [1., 1.]];
+        let area = self.area(&run.corners);
         unsafe {
+            let reads = run.steps.iter().any(|s| s.frame.is_some());
+            // Without the frame behind it the layer would show garbage.
+            if reads && !self.copy_frame(area) {
+                return;
+            }
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(quad));
             layout(gl, &[2, 2]);
-            for step in &run.steps {
+            for (k, step) in run.steps.iter().enumerate() {
                 let p = self.program(step);
                 let (positions, mvp, mode) = match step.target {
+                    // A material reading the frame is placed where the layer is on screen, to
+                    // find what's under it (composelayer), while it draws into the buffer.
+                    Some(i) if k == 0 && step.frame.is_some() => {
+                        self.target(&run.buffers[i]);
+                        (run.corners, self.mvp, 0)
+                    }
                     Some(i) => {
                         // Buffers keep the image's top row first, like uploaded textures.
-                        let b = &run.buffers[i];
-                        gl.bind_framebuffer(glow::FRAMEBUFFER, Some(b.fbo));
-                        gl.viewport(0, 0, b.tex.size[0] as i32, b.tex.size[1] as i32);
-                        gl.disable(glow::BLEND);
+                        self.target(&run.buffers[i]);
                         (uvs.map(|[u, v]| [u * 2. - 1., v * 2. - 1.]), IDENTITY, 0)
                     }
                     None => {
                         self.screen();
                         let mode = match (run.blend, self.copy) {
                             (Blend::Mode(m), Some(_)) => {
-                                self.copy_frame(FRAME_UNIT);
+                                self.copy_frame(area);
                                 gl.disable(glow::BLEND);
                                 gl.uniform_1_i32(p.blend.as_ref(), m);
                                 3
@@ -731,6 +796,16 @@ impl Frame<'_> {
             }
         }
     }
+
+    /// Targets one of a layer's buffers, unblended.
+    unsafe fn target(&self, b: &Buffer) {
+        let gl = self.gl;
+        unsafe {
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(b.fbo));
+            gl.viewport(0, 0, b.tex.size[0] as i32, b.tex.size[1] as i32);
+            gl.disable(glow::BLEND);
+        }
+    }
 }
 
 /// Turns on GL blending for `blend` and returns the `BLEND_STEP` mode its colour needs. A
@@ -744,7 +819,8 @@ unsafe fn blend_func(gl: &glow::Context, blend: Blend) -> i32 {
     };
     unsafe {
         gl.enable(glow::BLEND);
-        gl.blend_func(src, dst);
+        // The screen's alpha stays 1, so copies of the frame are opaque.
+        gl.blend_func_separate(src, dst, glow::ZERO, glow::ONE);
     }
     mode
 }
@@ -966,12 +1042,13 @@ unsafe fn frame(
             glow::UNSIGNED_BYTE,
             glow::PixelUnpackData::Slice(None),
         );
-        // No mipmaps: without this the texture is incomplete and reads as black.
-        gl.tex_parameter_i32(
-            glow::TEXTURE_2D,
-            glow::TEXTURE_MIN_FILTER,
-            glow::NEAREST as i32,
-        );
+        // No mipmaps (without them a mipmapped filter reads as black), and no wrapping: layers
+        // partly off screen read its edge.
+        let param = |name, value: u32| gl.tex_parameter_i32(glow::TEXTURE_2D, name, value as i32);
+        param(glow::TEXTURE_MIN_FILTER, glow::LINEAR);
+        param(glow::TEXTURE_MAG_FILTER, glow::LINEAR);
+        param(glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE);
+        param(glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE);
         Ok(tex)
     }
 }

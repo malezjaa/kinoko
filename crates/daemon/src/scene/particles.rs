@@ -37,7 +37,7 @@ struct Node {
     lag: f32,
     /// Rope trails pass velocity over size, so the shader's trail doesn't grow with size.
     rope: bool,
-    /// System space to scene space.
+    /// System space to scene space, through the perspective camera for perspective systems.
     model: [f32; 16],
     vertices: glow::Buffer,
     /// Two triangles per particle, for as many as the system can hold; never changes.
@@ -128,6 +128,17 @@ impl Node {
             .flat_map(u32::to_ne_bytes)
             .collect();
         let [a, b, c, d, e, f] = system.transform;
+        #[rustfmt::skip]
+        let model = [
+            a, b, 0., 0.,
+            c, d, 0., 0.,
+            0., 0., system.depth, 0.,
+            e, f, 0., 1.,
+        ];
+        let model = match system.eye {
+            Some(eye) => mul(&perspective(eye), &model),
+            None => model,
+        };
         unsafe {
             let index_buffer = gl.create_buffer()?;
             gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(index_buffer));
@@ -138,13 +149,7 @@ impl Node {
                 blend: system.blend,
                 lag,
                 rope,
-                #[rustfmt::skip]
-                model: [
-                    a, b, 0., 0.,
-                    c, d, 0., 0.,
-                    0., 0., 1., 0.,
-                    e, f, 0., 1.,
-                ],
+                model,
                 vertices: gl.create_buffer()?,
                 indices: index_buffer,
             })
@@ -198,6 +203,20 @@ impl Node {
     }
 }
 
+/// Projects scene space through a camera at `eye` looking down -z: a point at depth z moves
+/// toward the eye's x and y by z / (eye z - z) of its offset, so the z = 0 plane stays put and
+/// far particles look smaller and slower. Points behind the camera get w < 0 and are clipped.
+fn perspective([x, y, distance]: [f32; 3]) -> [f32; 16] {
+    #[rustfmt::skip]
+    let m = [
+        1., 0., 0., 0.,
+        0., 1., 0., 0.,
+        -x / distance, -y / distance, 0., -1. / distance,
+        0., 0., 0., 1.,
+    ];
+    m
+}
+
 /// `a` after `b`, both column-major 4x4.
 fn mul(a: &[f32; 16], b: &[f32; 16]) -> [f32; 16] {
     std::array::from_fn(|i| {
@@ -219,5 +238,20 @@ mod tests {
         let shift = [1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 5., 0., 0., 1.];
         let m = mul(&shift, &double);
         assert_eq!(m[0] * 1. + m[12], 7.);
+    }
+
+    #[test]
+    fn perspective_shrinks_toward_the_centre() {
+        let m = perspective([100., 50., 1000.]);
+        let project = |[x, y, z]: [f32; 3]| {
+            let p: [f32; 4] =
+                std::array::from_fn(|r| m[r] * x + m[4 + r] * y + m[8 + r] * z + m[12 + r]);
+            [p[0] / p[3], p[1] / p[3], p[3]]
+        };
+        // At z = 0 nothing moves; 1000 units back, offsets from the centre halve.
+        assert_eq!(project([30., 70., 0.]), [30., 70., 1.]);
+        assert_eq!(project([300., 50., -1000.]), [200., 50., 2.]);
+        // Behind the camera, w is negative.
+        assert!(project([0., 0., 1500.])[2] < 0.);
     }
 }

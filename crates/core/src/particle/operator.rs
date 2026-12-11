@@ -40,7 +40,8 @@ pub enum Operator {
         force: Vec3,
         drag: f32,
     },
-    /// Pushes particles through a noise field drifting over time.
+    /// Carries particles through a noise field drifting over time: the field is a velocity of
+    /// up to `speed`, so turbulence alone never speeds a particle up without bound.
     Turbulence {
         speed: [f32; 2],
         scale: f32,
@@ -49,7 +50,7 @@ pub enum Operator {
         phase: [f32; 2],
     },
     /// Pulls particles toward a control point (pushes, with a negative `scale`), within
-    /// `threshold` of it.
+    /// `threshold` of it, fading out toward the threshold.
     Attract {
         point: usize,
         origin: Vec3,
@@ -196,8 +197,8 @@ impl Operator {
                     env.time * timescale * size + phase[0] + (phase[1] - phase[0]) * random(0);
                 let at = add(scale(p.position, *size), [drift; 3]);
                 let strength = speed[0] + (speed[1] - speed[0]) * random(1);
-                let push = scale(mul(noise3(at), *mask), strength * dt);
-                p.velocity = add(p.velocity, push);
+                let carry = scale(mul(noise3(at), *mask), strength * dt);
+                p.position = add(p.position, carry);
             }
             Self::Attract {
                 point,
@@ -211,7 +212,8 @@ impl Operator {
                 let to = sub(add(centre, *origin), p.position);
                 let distance = length(to);
                 if distance > 0. && distance < *threshold {
-                    p.velocity = add(p.velocity, scale(to, strength * dt / distance));
+                    let pull = strength * dt * (1. - distance / threshold);
+                    p.velocity = add(p.velocity, scale(to, pull / distance));
                 }
             }
             Self::Vortex {

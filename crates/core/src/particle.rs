@@ -34,6 +34,8 @@ const STEP: f32 = 1. / 30.;
 const MAX_PREWARM: f32 = 10.;
 /// A control point flag: it follows the pointer.
 const FOLLOWS_POINTER: u64 = 1;
+/// A system flag: it's seen through a perspective camera, so depth shrinks and slows particles.
+const PERSPECTIVE: u64 = 4;
 
 pub struct Definition {
     /// Most particles alive at once.
@@ -47,6 +49,7 @@ pub struct Definition {
     pub animation: Animation,
     pub renderer: Renderer,
     pub children: Vec<ChildEntry>,
+    pub perspective: bool,
     /// Parts of the file the simulation doesn't run yet.
     pub unsupported: Vec<String>,
 }
@@ -187,6 +190,7 @@ impl Definition {
                 Some("randomframe") => Animation::RandomFrame,
                 _ => Animation::Sequence(num(&v["sequencemultiplier"], 1.)),
             },
+            perspective: v["flags"].as_u64().unwrap_or(0) & PERSPECTIVE != 0,
             unsupported,
         }
     }
@@ -427,6 +431,28 @@ mod tests {
         s.advance(1.);
         let p = &s.particles()[0];
         assert!(p.velocity[0] > 40. && p.position[0] > 10., "{p:?}");
+    }
+
+    #[test]
+    fn turbulence_never_outruns_its_speed() {
+        let mut s = sim(json!({
+            "maxcount": 1,
+            "emitter": [{"name": "sphererandom", "instantaneous": 1, "rate": 0, "distancemax": 0}],
+            "initializer": [{"name": "lifetimerandom", "min": 20, "max": 20}],
+            "operator": [
+                {"name": "movement"},
+                {"name": "turbulence", "speedmin": 100, "speedmax": 100},
+            ],
+        }));
+        let mut last = [0.; 3];
+        for _ in 0..300 {
+            s.advance(1. / 30.);
+            let p = s.particles()[0].position;
+            let step = math::length(math::sub(p, last));
+            assert!(step <= 100. * 3f32.sqrt() / 30. + 1e-3, "{step}");
+            last = p;
+        }
+        assert!(math::length(last) > 1., "it should actually move: {last:?}");
     }
 
     #[test]

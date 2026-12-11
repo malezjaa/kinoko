@@ -56,6 +56,11 @@ pub struct Particles {
     pub name: String,
     /// System space to scene space: x' = a x + c y + e, y' = b x + d y + f, as [a b c d e f].
     pub transform: [f32; 6],
+    /// Scales system z; only perspective systems use it.
+    pub depth: f32,
+    /// The camera a perspective system is seen through, in scene space: it looks down -z at
+    /// the scene's centre, from where the z = 0 plane fills the scene. `None` for flat systems.
+    pub eye: Option<[f32; 3]>,
     pub blend: Blend,
     /// Draws the particles with `genericparticle`.
     pub material: Pass,
@@ -203,6 +208,11 @@ impl Scene {
             files,
             props,
             scene: [width, height],
+            eye: [
+                width / 2.,
+                height / 2.,
+                camera_distance(general, height, &props),
+            ],
             decode,
             images: HashMap::new(),
             videos: HashMap::new(),
@@ -288,6 +298,8 @@ struct Ctx<'a> {
     props: Props<'a>,
     /// The scene's size, which fullscreen layers cover.
     scene: [f32; 2],
+    /// Where perspective particle systems are seen from.
+    eye: [f32; 3],
     decode: bool,
     images: HashMap<String, Image>,
     videos: HashMap<String, Video>,
@@ -500,6 +512,11 @@ fn particles(
         name,
         file,
         transform: world.0,
+        depth: props
+            .floats(o.get("scale"), &[1.; 3])
+            .get(2)
+            .copied()
+            .unwrap_or(1.),
         overrides,
         count: factor("count").max(0.),
         max: None,
@@ -513,6 +530,7 @@ struct System<'a> {
     name: &'a str,
     file: &'a str,
     transform: [f32; 6],
+    depth: f32,
     overrides: Overrides,
     /// Multiplies its particle limit.
     count: f32,
@@ -603,6 +621,7 @@ impl System<'_> {
                 name,
                 file: &entry.file,
                 transform: self.transform,
+                depth: self.depth,
                 overrides: self.overrides,
                 count: self.count,
                 max: entry.max,
@@ -621,6 +640,8 @@ impl System<'_> {
         Ok(Particles {
             name: name.to_owned(),
             transform: self.transform,
+            depth: self.depth,
+            eye: definition.perspective.then_some(ctx.eye),
             blend,
             material,
             max: ((max as f32 * self.count) as usize).min(particle::MAX_PER_SYSTEM),
@@ -905,6 +926,15 @@ impl Ctx<'_> {
             self.images.insert(key.clone(), image);
         }
         Ok(Input::Image(key))
+    }
+}
+
+/// How far the perspective particle camera stands from the z = 0 plane: 1000 units, or as far
+/// as `perspectiveoverridefov` (degrees, vertical) needs to see the scene's height.
+fn camera_distance(general: &Value, height: f32, props: &Props) -> f32 {
+    match props.float(general.get("perspectiveoverridefov"), 0.) {
+        fov if fov > 0. && fov < 179. => height / (2. * (fov.to_radians() / 2.).tan()),
+        _ => 1000.,
     }
 }
 
